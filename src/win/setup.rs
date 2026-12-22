@@ -22,7 +22,8 @@ use crate::{
     deck::{Deck, Spot, put},
 };
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::Arc,
@@ -233,14 +234,23 @@ fn quit() -> io::Result<()> {
     }
 }
 
-/// Puts a new chad.exe in the place of the old one. Windows can hold on to the file for a
-/// while after the program has ended, so the old one goes aside, and away with the next start.
+/// Puts a new chad.exe in the place of the old one, which stays until the new one is on
+/// the disk in full. Windows can hold on to the file of a program for a while after it
+/// has ended. Then it can't be overwritten, only moved: it goes aside, and away with the
+/// next start.
 fn replace(own: &Path, new: &[u8]) -> io::Result<()> {
-    let old = own.with_extension("old");
-    if own.exists() {
-        fs::rename(own, &old)?;
-    }
-    put(own, new).inspect_err(|_| _ = fs::rename(&old, own))
+    let (part, old) = (own.with_extension("part"), own.with_extension("old"));
+    let written = fs::File::create(&part).and_then(|mut file| {
+        file.write_all(new)?;
+        file.sync_all()
+    });
+    let swapped = written.and_then(|()| {
+        fs::rename(&part, own).or_else(|_| {
+            fs::rename(own, &old)?;
+            fs::rename(&part, own).inspect_err(|_| _ = fs::rename(&old, own))
+        })
+    });
+    swapped.inspect_err(|_| _ = fs::remove_file(&part))
 }
 
 /// Copies the program and the Windows pins, and reads the pins back from the disk to
@@ -417,6 +427,17 @@ mod tests {
         // the next one finds the leftovers of this one
         replace(&own, b"MZ newest").unwrap();
         assert_eq!(fs::read(&own).unwrap(), b"MZ newest");
+    }
+
+    /// Between moving the old one aside and the new one being there, there is no program.
+    #[test]
+    fn an_update_is_one_step_when_nothing_holds_on_to_the_old_program() {
+        let t = Temp::new();
+        let own = t.0.join("chad.exe");
+        fs::write(&own, "MZ old").unwrap();
+        replace(&own, b"MZ newer").unwrap();
+        assert_eq!(fs::read(&own).unwrap(), b"MZ newer");
+        assert!(!t.0.join("chad.old").exists() && !t.0.join("chad.part").exists());
     }
 
     #[test]
