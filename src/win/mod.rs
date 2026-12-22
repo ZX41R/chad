@@ -13,16 +13,17 @@ pub mod private;
 pub mod registry;
 pub mod seal;
 pub mod setup;
+pub mod source;
 pub mod takeover;
+pub mod theme;
 
 use std::{
-    path::Path,
     ptr::null,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::SystemTime,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HWND},
+    Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
     System::Threading::*,
     UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId},
 };
@@ -38,8 +39,8 @@ pub fn class_of(hwnd: HWND) -> String {
     String::from_utf16_lossy(&name[..len.max(0) as usize])
 }
 
-/// The name of the program a window belongs to, lower case and without the .exe.
-pub fn program(hwnd: HWND) -> String {
+/// The program a window belongs to. Empty if that cannot be told.
+pub fn path_of(hwnd: HWND) -> String {
     let mut path = [0; 1024];
     let (mut len, mut id) = (path.len() as u32, 0);
     unsafe {
@@ -52,23 +53,36 @@ pub fn program(hwnd: HWND) -> String {
             CloseHandle(handle);
         }
     }
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    Path::new(&path).file_stem().map_or(String::new(), |s| s.to_string_lossy().to_lowercase())
+    String::from_utf16_lossy(&path[..len as usize])
 }
 
-/// Starts a program and does not wait for it. Goes through CreateProcess directly,
-/// std::process would be 40 KB of the exe.
-pub fn launch(line: &str) -> bool {
+/// A program that was started.
+pub struct Started(HANDLE);
+
+impl Started {
+    pub fn gone(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Starts a program. Goes through CreateProcess directly, std::process would be 40 KB
+/// of the exe.
+pub fn launch(line: &str) -> Option<Started> {
     unsafe {
         let mut line = wide(line);
         let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
         let mut started = std::mem::zeroed();
         let ok = CreateProcessW(null(), line.as_mut_ptr(), null(), null(), 0, 0, null(), null(), &start, &mut started) != 0;
-        if ok {
+        ok.then(|| {
             CloseHandle(started.hThread);
-            CloseHandle(started.hProcess);
-        }
-        ok
+            Started(started.hProcess)
+        })
     }
 }
 

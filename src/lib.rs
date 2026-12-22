@@ -1,11 +1,7 @@
-pub mod canvas;
-pub mod card;
 pub mod clip;
 pub mod deck;
 pub mod dib;
-pub mod dither;
-pub mod font;
-pub mod notice;
+pub mod image;
 pub mod panel;
 pub mod place;
 pub mod text;

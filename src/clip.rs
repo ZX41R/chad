@@ -1,7 +1,8 @@
 //! One clip. The head is what the panel needs and stays in memory. The body is
 //! what goes back on the clipboard and stays on disk until it is asked for.
 
-use crate::canvas::Bits;
+use crate::image::Image;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -25,7 +26,10 @@ pub struct Head {
     pub lines: u32,
     pub pixels: (u32, u32),
     pub hash: u64,
-    pub thumb: Bits,
+    /// The icon of that program.
+    pub icon: Option<Arc<Image>>,
+    /// A small version of a picture.
+    pub thumb: Option<Arc<Image>>,
 }
 
 /// Standard formats go by number. The rest go by name, their numbers change at every boot.
@@ -38,16 +42,13 @@ pub enum Format {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Body(pub Vec<(Format, Vec<u8>)>);
 
-/// Stands for a line break in the one line preview.
-pub const BREAK: char = '\u{21b5}';
-
 const LINE: usize = 200;
 const HAY: usize = 2000;
 
 impl Head {
     /// Nothing for text that is only blanks.
     pub fn text(text: &str, from: &str) -> Option<Head> {
-        let line = flatten(text, LINE, Some(BREAK));
+        let line = flatten(text, LINE);
         if line.is_empty() {
             return None;
         }
@@ -55,12 +56,13 @@ impl Head {
             kind: Kind::Text,
             from: from.into(),
             line,
-            hay: flatten(text, HAY, None).to_lowercase(),
+            hay: flatten(text, HAY).to_lowercase(),
             size: text.chars().count() as u64,
             lines: text.lines().count() as u32,
             pixels: (0, 0),
             hash: hash(text.as_bytes()),
-            thumb: Bits::default(),
+            icon: None,
+            thumb: None,
         })
     }
 
@@ -78,37 +80,40 @@ impl Head {
         Some(Head {
             kind: Kind::Files,
             from: from.into(),
-            line: flatten(&line, LINE, None),
-            hay: flatten(&all, HAY, None).to_lowercase(),
+            line: flatten(&line, LINE),
+            hay: flatten(&all, HAY).to_lowercase(),
             size: all.len() as u64,
             lines: paths.len() as u32,
             pixels: (0, 0),
             hash: hash(all.as_bytes()),
-            thumb: Bits::default(),
+            icon: None,
+            thumb: None,
         })
     }
 
-    pub fn image(pixels: (u32, u32), data: &[u8], thumb: Bits, from: &str) -> Head {
+    pub fn image(pixels: (u32, u32), data: &[u8], thumb: Option<Image>, from: &str) -> Head {
         let line = match pixels {
-            (0, _) => "image".into(),
-            (w, h) => format!("image {w} x {h}"),
+            (0, _) => "Picture".into(),
+            (w, h) => format!("{w} x {h}"),
         };
         Head {
             kind: Kind::Image,
             from: from.into(),
-            hay: line.clone(),
+            hay: format!("picture image {line}").to_lowercase(),
             line,
             size: data.len() as u64,
             lines: 1,
             pixels,
             hash: hash(data),
-            thumb,
+            icon: None,
+            thumb: thumb.map(Arc::new),
         }
     }
 
     /// Every word has to be in there somewhere.
     pub fn matches(&self, words: &str) -> bool {
-        words.to_lowercase().split_whitespace().all(|w| self.hay.contains(w))
+        let from = self.from.to_lowercase();
+        words.to_lowercase().split_whitespace().all(|w| self.hay.contains(w) || from.contains(w))
     }
 
     pub fn same_as(&self, other: &Head) -> bool {
@@ -123,9 +128,8 @@ impl Head {
         out.0.extend(self.size.to_le_bytes());
         out.0.extend(self.hash.to_le_bytes());
         [self.lines, self.pixels.0, self.pixels.1].iter().for_each(|n| out.number(*n));
-        out.number(self.thumb.w as u32);
-        out.number(self.thumb.h as u32);
-        out.bytes(&self.thumb.data);
+        out.image(&self.icon);
+        out.image(&self.thumb);
         out.0
     }
 
@@ -145,11 +149,8 @@ impl Head {
             hash: u64::from_le_bytes(r.take(8)?.try_into().ok()?),
             lines: r.number()?,
             pixels: (r.number()?, r.number()?),
-            thumb: Bits {
-                w: r.number()?.try_into().ok()?,
-                h: r.number()?.try_into().ok()?,
-                data: r.bytes()?.to_vec(),
-            },
+            icon: r.image()?,
+            thumb: r.image()?,
         };
         r.0.is_empty().then_some(head)
     }
@@ -191,8 +192,8 @@ impl Body {
     }
 }
 
-/// One line, single spaces, nothing invisible. Line breaks become `mark`, or a space without one.
-fn flatten(text: &str, limit: usize, mark: Option<char>) -> String {
+/// One line and nothing invisible. Two spaces stand for a line break, one for any other gap.
+fn flatten(text: &str, limit: usize) -> String {
     let mut out = String::new();
     let (mut count, mut space, mut newline) = (0, false, false);
     for c in text.chars() {
@@ -201,13 +202,13 @@ fn flatten(text: &str, limit: usize, mark: Option<char>) -> String {
             _ if c.is_whitespace() => space = true,
             _ if hidden(c) => {}
             _ => {
-                let gap: &[char] = match (newline, space, mark) {
-                    _ if count == 0 => &[],
-                    (true, _, Some(mark)) => &[' ', mark, ' '],
-                    (true, ..) | (_, true, _) => &[' '],
-                    _ => &[],
+                let gap = match (newline, space) {
+                    _ if count == 0 => "",
+                    (true, _) => "  ",
+                    (_, true) => " ",
+                    _ => "",
                 };
-                for c in gap.iter().copied().chain([c]) {
+                for c in gap.chars().chain([c]) {
                     if count == limit {
                         return out;
                     }
@@ -243,6 +244,12 @@ impl Writer {
         self.number(bytes.len() as u32);
         self.0.extend(bytes);
     }
+
+    fn image(&mut self, image: &Option<Arc<Image>>) {
+        let (w, h, px) = image.as_ref().map_or((0, 0, &[][..]), |i| (i.w, i.h, &i.px));
+        [w, h, px.len() as u32 * 4].iter().for_each(|n| self.number(*n));
+        self.0.extend(px.iter().flat_map(|p| p.to_le_bytes()));
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -261,6 +268,15 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.number()? as usize;
         self.take(n)
+    }
+
+    fn image(&mut self) -> Option<Option<Arc<Image>>> {
+        let (w, h, px) = (self.number()?, self.number()?, self.bytes()?);
+        if w as u64 * h as u64 * 4 != px.len() as u64 {
+            return None;
+        }
+        let px: Vec<u32> = px.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
+        Some((!px.is_empty()).then(|| Arc::new(Image { w, h, px })))
     }
 
     fn string(&mut self) -> Option<String> {
@@ -282,8 +298,8 @@ mod tests {
     }
 
     #[test]
-    fn line_breaks_are_marked_and_blank_lines_skipped() {
-        assert_eq!(line("fn main() {\r\n\r\n    go();\n}\n"), "fn main() { \u{21b5} go(); \u{21b5} }");
+    fn line_breaks_become_two_spaces_and_blank_lines_are_skipped() {
+        assert_eq!(line("fn main() {\r\n\r\n    go();\n}\n"), "fn main() {  go();  }");
     }
 
     #[test]
@@ -330,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn the_program_it_came_from_can_be_searched_for() {
+        let h = Head::text("git push", "Visual Studio Code").unwrap();
+        assert!(h.matches("studio push"));
+        assert!(!h.matches("firefox push"));
+    }
+
+    #[test]
+    fn pictures_show_their_size_and_are_found_by_what_they_are() {
+        let h = Head::image((1600, 900), &[1], None, "Paint");
+        assert_eq!(h.line, "1600 x 900");
+        assert!(h.matches("image") && h.matches("picture 1600") && h.matches("paint"));
+        assert_eq!(Head::image((0, 0), &[1], None, "").line, "Picture");
+    }
+
+    #[test]
     fn search_ignores_case_outside_ascii_too() {
         assert!(Head::text("\u{c9}COLE \u{41f}\u{420}\u{418}\u{412}\u{415}\u{422}", "").unwrap().matches("\u{e9}cole \u{43f}\u{440}\u{438}"));
     }
@@ -350,14 +381,15 @@ mod tests {
         let a = Head::text("hello", "firefox").unwrap();
         assert!(a.same_as(&Head::text("hello", "code").unwrap()));
         assert!(!a.same_as(&Head::text("hello ", "firefox").unwrap()));
-        assert!(!a.same_as(&Head::image((1, 1), b"hello", Bits::default(), "x")));
+        assert!(!a.same_as(&Head::image((1, 1), b"hello", None, "x")));
     }
 
     #[test]
     fn heads_and_bodies_survive_a_round_trip() {
-        let mut thumb = Bits::new(9, 2);
-        thumb.set(8, 1);
-        let mut h = Head::image((1920, 1080), &[1, 2, 3], thumb, "snippingtool");
+        let image = |w, h| Image { w, h, px: (0..w * h).map(|i| i << 20 | 0xff).collect() };
+        let mut h = Head::image((1920, 1080), &[1, 2, 3], Some(image(9, 2)), "Snipping Tool");
+        assert_eq!(Head::from_bytes(&h.to_bytes()).as_ref(), Some(&h));
+        h.icon = Some(Arc::new(image(16, 16)));
         h.hay = "\u{645}".into();
         assert_eq!(Head::from_bytes(&h.to_bytes()), Some(h));
         let b = Body(vec![(Format::Number(13), vec![1, 0]), (Format::Name("HTML Format".into()), vec![]), (Format::Name("\u{e9}".into()), vec![9; 300])]);

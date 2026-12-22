@@ -1,98 +1,51 @@
-//! Puts a notice on the screen and waits for the answer. A normal window, unlike the panel.
+//! Asks with a normal Windows dialog.
 
-use super::{ink::Ink, wide};
-use crate::{canvas::Canvas, notice::Notice, view::Size};
+use super::wide;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{
-        HiDpi::*,
-        Input::KeyboardAndMouse::{ReleaseCapture, VK_ESCAPE, VK_RETURN},
-        WindowsAndMessaging::*,
+use windows_sys::{
+    Win32::{
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        UI::{Controls::*, WindowsAndMessaging::*},
     },
+    core::{BOOL, HRESULT},
 };
 
-const CLOSED: u32 = WM_APP;
-
-/// True for yes. Closing the window is a no.
-pub fn ask(notice: &Notice) -> bool {
-    unsafe {
-        let mut mouse = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut mouse);
-        let monitor = MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
-        let (mut dpi, mut same) = (96, 0);
-        GetMonitorInfoW(monitor, &mut info);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
-
-        let size = Size::new(dpi);
-        let (w, h, work) = (size.w, notice.height(&size), info.rcWork);
-        let mut canvas = Canvas::new(w, h);
-        notice.draw(&mut canvas, &size);
-        let Some(mut ink) = Ink::new(w, h, &size) else { return false };
-        ink.draw(&canvas, &[]);
-
-        let (name, instance) = (wide("chad.notice"), GetModuleHandleW(null()));
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(behave),
-            hInstance: instance,
-            hIcon: LoadIconW(instance, 1 as _),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: name.as_ptr(),
-            ..std::mem::zeroed()
-        };
-        RegisterClassW(&class);
-        let (x, y) = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
-        let hwnd = CreateWindowExW(WS_EX_APPWINDOW, name.as_ptr(), wide("chad").as_ptr(), WS_POPUP, x, y, w, h, null_mut(), null_mut(), instance, null());
-        if hwnd.is_null() {
-            return false;
-        }
-        let square = DWMWCP_DONOTROUND;
-        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &raw const square as _, 4);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-
-        let mut msg = std::mem::zeroed();
-        let answer = loop {
-            if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
-                break false;
-            }
-            let at = (msg.lParam as i16 as i32, (msg.lParam >> 16) as i16 as i32);
-            match msg.message {
-                WM_KEYDOWN if msg.wParam == VK_RETURN as usize => break true,
-                WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize => break false,
-                CLOSED => break false,
-                WM_LBUTTONUP => {
-                    if let Some(answer) = notice.hit(&size, h, at.0, at.1) {
-                        break answer;
-                    }
-                }
-                // anywhere else moves the window
-                WM_LBUTTONDOWN if notice.hit(&size, h, at.0, at.1).is_none() => {
-                    ReleaseCapture();
-                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                }
-                WM_PAINT if msg.hwnd == hwnd => {
-                    let mut paint = std::mem::zeroed();
-                    ink.show(BeginPaint(hwnd, &mut paint));
-                    EndPaint(hwnd, &paint);
-                }
-                _ => _ = DispatchMessageW(&msg),
-            }
-        };
-        DestroyWindow(hwnd);
-        answer
-    }
+pub struct Question<'a> {
+    pub title: &'a str,
+    pub text: &'a str,
+    pub yes: &'a str,
+    /// Whether there is anything to choose.
+    pub cancel: bool,
 }
 
-unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+/// True for yes. Closing the window is a no.
+pub fn ask(question: &Question) -> bool {
+    type TaskDialog = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+    let [title, text, yes, name] = [question.title, question.text, question.yes, "chad"].map(wide);
+    let button = TASKDIALOG_BUTTON { nButtonID: IDOK, pszButtonText: yes.as_ptr() };
+    let mut answer = 0;
     unsafe {
-        match msg {
-            WM_CLOSE => PostMessageW(hwnd, CLOSED, 0, 0) as LRESULT * 0,
-            WM_ERASEBKGND => 1,
-            _ => DefWindowProcW(hwnd, msg, w, l),
+        let mut config: TASKDIALOGCONFIG = std::mem::zeroed();
+        config.cbSize = size_of::<TASKDIALOGCONFIG>() as u32;
+        config.hInstance = GetModuleHandleW(null());
+        config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+        config.dwCommonButtons = if question.cancel { TDCBF_CANCEL_BUTTON } else { 0 };
+        config.pszWindowTitle = name.as_ptr();
+        // the first icon in the exe
+        config.Anonymous1.pszMainIcon = 1 as _;
+        config.pszMainInstruction = title.as_ptr();
+        config.pszContent = text.as_ptr();
+        config.cButtons = 1;
+        config.pButtons = &button;
+        config.nDefaultButton = IDOK;
+
+        // loaded only when there is something to ask, the panel never needs it
+        let dialog = GetProcAddress(LoadLibraryW(wide("comctl32.dll").as_ptr()), c"TaskDialogIndirect".as_ptr() as _);
+        let shown = dialog.is_some_and(|f| std::mem::transmute::<_, TaskDialog>(f)(&config, &mut answer, null_mut(), null_mut()) == 0);
+        if !shown {
+            let all = wide(&format!("{}\n\n{}", question.title, question.text));
+            answer = MessageBoxW(null_mut(), all.as_ptr(), name.as_ptr(), MB_SETFOREGROUND | if question.cancel { MB_OKCANCEL } else { MB_OK });
         }
     }
+    answer == IDOK
 }

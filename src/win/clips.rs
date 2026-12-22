@@ -3,13 +3,17 @@
 
 use super::{
     board::{Board, picture_of, text_of},
-    clock, keys, program, wide,
+    clock,
+    ink::Fonts,
+    keys,
+    source::program,
+    wide,
 };
 use crate::{
     deck::{Card, Chore, Vault, read_body, write},
-    dither::{dither, fit},
+    image::{fit, scale},
     text::wrap,
-    view::Inside,
+    view::{Face, Inside, Size},
 };
 use std::{
     path::{Path, PathBuf},
@@ -28,8 +32,8 @@ use windows_sys::Win32::{
 };
 
 pub enum Job {
-    /// Load a card for the look view. The room for it in letters and in pixels.
-    Look { at: u64, path: PathBuf, letters: (i32, i32), pixels: (u32, u32) },
+    /// Load a card for the look view, for as much room as there is.
+    Look { at: u64, path: PathBuf, size: Size, room: (i32, i32) },
     /// The deck changed, the files have to follow.
     Chore(Chore),
     /// Put a card on the clipboard and press ctrl+v in `target`, unless that is null.
@@ -118,7 +122,7 @@ impl Drop for Clips {
 
 fn named(hwnd: HWND) -> String {
     let name = if hwnd.is_null() { String::new() } else { program(hwnd) };
-    if name.is_empty() { "another program".into() } else { name }
+    if name.is_empty() { "Another program".into() } else { name }
 }
 
 struct Worker {
@@ -178,7 +182,7 @@ impl Worker {
 
     fn work(&self, job: Job) {
         match job {
-            Job::Look { at, path, letters, pixels } => self.say(News::Inside(at, self.look(&path, letters, pixels))),
+            Job::Look { at, path, size, room } => self.say(News::Inside(at, self.look(&path, &size, room))),
             Job::Chore(chore) => {
                 let mut result = chore.run();
                 for _ in 0..4 {
@@ -189,12 +193,12 @@ impl Worker {
                     }
                 }
                 if let Err(e) = result {
-                    self.say(News::Note(format!("the disk said no, error {}", e.raw_os_error().unwrap_or(0))));
+                    self.say(News::Note(format!("The disk said no, error {}", e.raw_os_error().unwrap_or(0))));
                 }
             }
             Job::Paste { path, plain, target, asked } => {
                 let Some(body) = read_body(&path, &*self.vault) else {
-                    return self.say(News::Failed("that card cannot be read".into()));
+                    return self.say(News::Failed("This clip can't be read".into()));
                 };
                 if asked.elapsed() > LATE {
                     return;
@@ -210,16 +214,20 @@ impl Worker {
         }
     }
 
-    fn look(&self, path: &Path, letters: (i32, i32), pixels: (u32, u32)) -> Inside {
+    fn look(&self, path: &Path, size: &Size, room: (i32, i32)) -> Inside {
         let Some(body) = read_body(path, &*self.vault) else {
-            return Inside::Lines(vec!["this card cannot be read".into()]);
+            return Inside::Lines(vec!["This clip can't be read".into()]);
         };
         if let Some(text) = text_of(&body) {
-            return Inside::Lines(wrap(&text, letters.0, LINES));
+            let fonts = Fonts::new(size);
+            return Inside::Lines(wrap(&text, LINES, |line, right| fonts.fits(Face::inside(right), line, room.0)));
         }
         match picture_of(&body) {
-            Some(p) => Inside::Picture(dither((p.w, p.h), |x, y| p.gray(x, y), fit((p.w, p.h), pixels))),
-            None => Inside::Lines(vec!["no preview for this kind of picture".into()]),
+            Some(p) => {
+                let to = fit((p.w, p.h), (room.0.max(1) as u32, room.1.max(1) as u32));
+                Inside::Picture(scale((p.w, p.h), |x, y| p.color(x, y), to))
+            }
+            None => Inside::Lines(vec!["No preview for this kind of picture".into()]),
         }
     }
 }

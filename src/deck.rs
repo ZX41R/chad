@@ -68,7 +68,7 @@ pub struct Deck {
 }
 
 /// Then the length of the sealed head (u32), the sealed head and the sealed body.
-const MAGIC: &[u8; 5] = b"chad\x01";
+const MAGIC: &[u8; 5] = b"chad\x02";
 const START: usize = MAGIC.len() + 4;
 const MAX_HEAD: usize = 1 << 20;
 
@@ -602,7 +602,7 @@ pub mod tests {
     fn a_head_length_from_hell_does_not_eat_the_memory() {
         let t = Temp::new();
         let d = open(&t);
-        fs::write(t.0.join("deck").join("000000000001.card"), b"chad\x01\xff\xff\xff\xffrest").unwrap();
+        fs::write(t.0.join("deck").join("000000000001.card"), b"chad\x02\xff\xff\xff\xffrest").unwrap();
         assert_eq!(d.recent.len(), 0);
         assert_eq!(open(&t).recent.len(), 0);
     }

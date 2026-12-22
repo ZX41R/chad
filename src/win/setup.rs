@@ -10,7 +10,7 @@
 
 use super::{
     app::{App, CLASS, QUIT, SHOW},
-    ask::ask,
+    ask::{Question, ask},
     launch, now,
     registry::Hive,
     seal::Safe,
@@ -19,7 +19,6 @@ use super::{
 };
 use crate::{
     deck::{Deck, Spot, put},
-    notice::Notice,
 };
 use std::{
     env, fs, io,
@@ -52,7 +51,7 @@ fn run(home: &Path) {
     unsafe { RegisterApplicationRestart(wide("run").as_ptr(), RESTART_NO_REBOOT) };
     match safe(home).and_then(|vault| App::new(home, vault)) {
         Ok(app) => app.run(),
-        Err(e) => tell("CHAD CANNOT OPEN ITS CARDS", &[&e.to_string(), "", "Nothing was deleted. They are in %LOCALAPPDATA%\\chad."]),
+        Err(e) => tell("chad can't open its clips", &format!("{e}\n\nNothing was deleted. They are in %LOCALAPPDATA%\\chad.")),
     }
 }
 
@@ -66,10 +65,12 @@ fn alone(name: &str) -> bool {
 
 /// Starts the installed one. True once it is up.
 fn bring_up(own: &Path) -> bool {
-    if find().is_null() {
-        launch(&format!("\"{}\" run", own.display()));
+    if !find().is_null() {
+        return true;
     }
-    wait(5, || !find().is_null())
+    let Some(started) = launch(&format!("\"{}\" run", own.display())) else { return false };
+    // the first time an antivirus reads all of it, and on a slow disk that takes a while
+    wait(60, || !find().is_null() || started.gone()) && !find().is_null()
 }
 
 /// Somebody opened chad.exe by hand.
@@ -80,19 +81,19 @@ fn start(home: &Path) {
     }
     let (hive, own) = (Hive::default(), home.join("chad.exe"));
     let first = !claimed(&hive);
-    if first && !ask(&welcome(count(&pinned))) {
+    if first && !ask(&Question { title: "chad takes over Win+V", text: &welcome(count(&pinned)), yes: "Take over", cancel: true }) {
         return;
     }
     if first {
         if let Err(e) = take_over(home, &exe, &own, &pinned, &hive) {
-            tell("THAT DID NOT WORK", &[&e.to_string(), "", "Windows keeps Win+V."]);
+            tell("That didn't work", &format!("{e}\n\nWindows keeps Win+V."));
             return;
         }
         restart_explorer();
-        if !wait(15, has_win_v) {
+        if !wait(60, has_win_v) {
             let _ = quit();
             give_back(&hive);
-            tell("THAT DID NOT WORK", &["Explorer does not let go of Win+V on this Windows.", "", "Everything is back the way it was."]);
+            tell("That didn't work", "Explorer doesn't let go of Win+V on this Windows.\n\nEverything is back the way it was.");
             return;
         }
     } else {
@@ -100,9 +101,9 @@ fn start(home: &Path) {
         let updated = if exe == own { Ok(()) } else { quit().and_then(|()| put(&own, &fs::read(&exe)?)) };
         let up = bring_up(&own);
         if let Err(e) = updated {
-            tell("THE UPDATE DID NOT WORK", &[&e.to_string(), "", "The one you had is still in place."]);
+            tell("The update didn't work", &format!("{e}\n\nThe one you had is still in place."));
         } else if !up {
-            tell("CHAD DOES NOT START", &["Something stops it, maybe the antivirus.", "", "Win+R, chad undo, gives Win+V back to Windows."]);
+            tell("chad doesn't start", "Something stops it, maybe the antivirus.\n\nWin+R, chad undo gives Win+V back to Windows.");
         }
     }
     poke(SHOW);
@@ -114,9 +115,9 @@ fn take_over(home: &Path, exe: &Path, own: &Path, pinned: &Path, hive: &Hive) ->
     move_in(home, exe, pinned)?;
     // it has to run before Windows lets go of anything
     let result = match bring_up(own) {
-        false => Err(io::Error::other("chad.exe does not start, maybe the antivirus stops it.")),
+        false => Err(io::Error::other("chad.exe doesn't start, maybe the antivirus stops it.")),
         true if claim(hive, own) => return Ok(()),
-        true => Err(io::Error::other("The registry did not take the change.")),
+        true => Err(io::Error::other("The registry didn't take the change.")),
     };
     give_back(hive);
     let _ = quit();
@@ -129,51 +130,44 @@ fn undo(home: &Path) {
     }
     let hive = Hive::default();
     if !claimed(&hive) {
-        return tell("NOTHING TO UNDO", &["Win+V is with Windows already."]);
+        return tell("Nothing to undo", "Windows has Win+V already.");
     }
-    let question = Notice {
-        title: "WINDOWS GETS WIN+V BACK",
-        lines: lines(&[
-            "The Windows clipboard history goes back to how it was, pins included.",
-            "Explorer restarts once. Folder windows close, running copies stop.",
-            "",
-            "Your cards stay in %LOCALAPPDATA%\\chad. Delete it when you are done.",
-        ]),
-        yes: "enter do it",
-        no: "esc leave it",
+    let question = Question {
+        title: "Windows gets Win+V back",
+        text: "The Windows clipboard history goes back to how it was, pins included.\n\nExplorer restarts once. Folder windows close and running file copies stop.\n\nYour clips stay in %LOCALAPPDATA%\\chad until you delete that folder.",
+        yes: "Give it back",
+        cancel: true,
     };
     if ask(&question) {
         let _ = quit();
         give_back(&hive);
         if let Some(Err(e)) = windows_pins().map(|pinned| restore_pins(home, &pinned)) {
-            tell("WINDOWS DID NOT GET ITS PINS BACK", &[&e.to_string(), "", "They are in %LOCALAPPDATA%\\chad\\windows-pins."]);
+            tell("Windows didn't get its pins back", &format!("{e}\n\nThey are in %LOCALAPPDATA%\\chad\\windows-pins."));
         }
         restart_explorer();
     }
 }
 
-fn welcome(found: Moved) -> Notice {
-    let pins = |n: usize| if n == 1 { "1 pin".into() } else { format!("{n} pins") };
-    let mut text = Vec::new();
-    if found.pins > 0 {
-        text.push(format!("{} from Windows come over first.", pins(found.pins)));
-    }
-    if found.lost > 0 {
-        text.push(format!("{} cannot be read and stay where they are.", pins(found.lost)));
-    }
-    text.push("Then the Windows clipboard history goes off.".into());
-    text.push("Explorer restarts once. Folder windows close, running copies stop.".into());
-    text.push(String::new());
-    text.push("Win+R, chad undo, puts it all back.".into());
-    Notice { title: "CHAD TAKES OVER WIN+V", lines: text, yes: "enter do it", no: "esc leave it" }
+fn welcome(found: Moved) -> String {
+    let pins = match found.pins {
+        0 => String::new(),
+        1 => "Your pin from Windows comes over first. ".into(),
+        n => format!("Your {n} pins from Windows come over first. "),
+    };
+    let lost = match found.lost {
+        0 => String::new(),
+        n => format!("{n} can't be read and stay where they are. "),
+    };
+    let then = if found.pins > 0 { "Then the" } else { "The" };
+    format!(
+        "{pins}{lost}{then} Windows clipboard history goes off.\n\n\
+        Explorer restarts once. Folder windows close and running file copies stop.\n\n\
+        To go back later: Win+R, chad undo"
+    )
 }
 
-fn lines(text: &[&str]) -> Vec<String> {
-    text.iter().map(|line| line.to_string()).collect()
-}
-
-fn tell(title: &'static str, text: &[&str]) {
-    ask(&Notice { title, lines: lines(text), yes: "enter ok", no: "" });
+fn tell(title: &str, text: &str) {
+    ask(&Question { title, text, yes: "OK", cancel: false });
 }
 
 fn find() -> HWND {
@@ -214,7 +208,7 @@ fn quit() -> io::Result<()> {
         if !process.is_null() {
             CloseHandle(process);
         }
-        if gone { Ok(()) } else { Err(io::Error::other("The one that is running does not want to end.")) }
+        if gone { Ok(()) } else { Err(io::Error::other("The one that is running doesn't want to end.")) }
     }
 }
 

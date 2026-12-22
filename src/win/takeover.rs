@@ -9,13 +9,11 @@
 //!
 //! What was there before is kept in Software\chad until `give_back`.
 
-use super::{registry::Hive, wide};
+use super::{board::picture, registry::Hive, wide};
 use crate::{
     clip::{Body, Format, Head},
     deck::{Deck, Vault, write},
     dib::Dib,
-    dither::{dither, fit},
-    view::THUMB,
 };
 use std::{
     fs,
@@ -161,11 +159,7 @@ fn read_pin(item: &Path) -> Option<(Head, Body)> {
     let bitmap = [("RGV2aWNlSW5kZXBlbmRlbnRCaXRtYXBWNQ==", 17), ("RGV2aWNlSW5kZXBlbmRlbnRCaXRtYXA=", 8)];
     let found = bitmap.into_iter().find_map(|(name, format)| Some((format, get(name)?)));
     let (format, data) = found.or_else(|| Some((8, super::decode::to_dib(&get("Qml0bWFw")?)?)))?;
-    let head = {
-        let picture = Dib::parse(&data)?;
-        let size = (picture.w, picture.h);
-        Head::image(size, &data, dither(size, |x, y| picture.gray(x, y), fit(size, THUMB)), "")
-    };
+    let head = picture(&data, Some(Dib::parse(&data)?), "");
     Some((head, Body([Some((Format::Number(format), data)), html].into_iter().flatten().collect())))
 }
 
@@ -219,6 +213,7 @@ pub fn restart_explorer() -> bool {
         let [exit, kernel, user] = &mut spare;
         GetProcessTimes(process, &mut shell.ProcessStartTime, exit, kernel, user);
 
+        let mut back = false;
         let (mut session, mut key) = (0, [0u16; CCH_RM_SESSION_KEY as usize + 1]);
         if RmStartSession(&mut session, 0, key.as_mut_ptr()) == 0 {
             RmRegisterResources(session, 0, null(), 1, &shell, 0, null());
@@ -227,17 +222,18 @@ pub fn restart_explorer() -> bool {
             RmGetList(session, &mut needed, &mut listed, null_mut(), &mut reasons);
             if needed > 0 && RmShutdown(session, 0, None) == 0 {
                 WaitForSingleObject(process, 10_000);
-                RmRestart(session, 0, None);
+                back = RmRestart(session, 0, None) == 0;
             }
             RmEndSession(session);
         }
         let gone = WaitForSingleObject(process, 0) == 0;
         CloseHandle(process);
 
-        // nobody gets left without a taskbar
-        let started = Instant::now();
+        // nobody gets left without a taskbar. One that is on its way gets time, a second
+        // one would only open a folder window.
+        let (started, patience) = (Instant::now(), if back { 30 } else { 1 });
         while gone && GetShellWindow().is_null() {
-            if started.elapsed() > Duration::from_secs(8) {
+            if started.elapsed() > Duration::from_secs(patience) {
                 super::launch("explorer.exe");
                 std::thread::sleep(Duration::from_secs(3));
                 break;

@@ -7,16 +7,18 @@ use super::{
     caret::Caret,
     clips::{Clips, Job, News},
     clock, clock_after,
-    ink::Ink,
+    ink::{Fonts, Ink},
     keys::{self, Grab, WIN_V, down, win_down},
-    now, wide,
+    now,
+    registry::Hive,
+    theme::{self, theme},
+    wide,
 };
 use crate::{
-    canvas::Canvas,
     deck::{Deck, Spot, Vault},
     panel::{Act, Key, Panel},
     place::{Rect, beside, place},
-    view::{self, Hit, Inside, Page, Size},
+    view::{self, Hit, Inside, Page, Size, Theme, View},
 };
 use std::{
     io,
@@ -30,7 +32,7 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, Threading::*},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
+    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
 };
 
 /// Window class, also how a second chad finds the first.
@@ -47,6 +49,10 @@ pub struct App {
     deck: Deck,
     clips: Clips,
     caret: Caret,
+    /// For the size the panel had last.
+    fonts: Option<(Size, Fonts)>,
+    /// Whether Windows rounds the corners and draws the line around it.
+    round: bool,
     /// Whether Win+V is ours.
     win_v: bool,
     /// While the panel is up.
@@ -63,14 +69,17 @@ struct Up {
     layout: HKL,
     grab: Grab,
     size: Size,
+    theme: Theme,
+    anchor: Anchor,
     panel: Panel,
     page: Page,
-    canvas: Canvas,
     ink: Ink,
     inside: Inside,
     /// Which card that is the inside of.
     inside_of: u64,
     mouse: (i32, i32),
+    /// The hint under it.
+    hot: Option<Key>,
     pressed: Option<Hit>,
     wheel: i32,
     /// Win is still down since Win+V, and V was tapped again.
@@ -79,14 +88,43 @@ struct Up {
     v_down: bool,
 }
 
+/// What the panel belongs to on the screen. It can get taller while it is up.
+struct Anchor {
+    caret: Option<Rect>,
+    window: Rect,
+    work: Rect,
+    /// The window is in a layer above ours.
+    covered: bool,
+}
+
+impl Anchor {
+    fn gap(size: &Size) -> i32 {
+        size.px(8)
+    }
+
+    /// How tall the panel can be.
+    fn room(&self, size: &Size) -> i32 {
+        let tall = self.work.h();
+        let free = |c: Rect| (self.work.bottom - c.bottom).max(c.top - self.work.top) - 2 * Anchor::gap(size);
+        self.caret.map_or(tall * 4 / 5, free).max(tall / 2)
+    }
+
+    fn place(&self, size: &Size, h: i32) -> (i32, i32) {
+        match self.covered {
+            true => beside(self.window, self.work, (size.w, h)),
+            false => place(self.caret, self.window, self.work, (size.w, h), Anchor::gap(size)),
+        }
+    }
+}
+
 impl App {
     pub fn new(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<App> {
         let mut deck = Deck::open(dir, vault.clone())?;
         deck.pins.iter().chain(&deck.recent).for_each(|card| clock_after(card.at));
-        let hwnd = window()?;
+        let (hwnd, round) = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
         deck.helper = Some(clips.helper());
-        let mut app = App { hwnd, deck, clips, caret: Caret::new(), win_v: false, up: None, held: None };
+        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, round, win_v: false, up: None, held: None };
         app.take_win_v();
         Ok(app)
     }
@@ -121,6 +159,7 @@ impl App {
             WM_TIMER => self.tick(),
             WM_PAINT => self.paint(),
             WM_MOUSEMOVE => self.hover(x, y, (msg.pt.x, msg.pt.y)),
+            WM_MOUSELEAVE => self.hover(-1, -1, (msg.pt.x, msg.pt.y)),
             WM_LBUTTONDOWN => self.button(x, y, true),
             WM_LBUTTONUP => self.button(x, y, false),
             WM_MOUSEWHEEL => self.wheel((w >> 16) as i16 as i32),
@@ -203,38 +242,37 @@ impl App {
         if let Some(c) = caret {
             screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
         }
-        let (size, work) = (Size::new(screen.dpi), screen.work);
-        let (gap, tall) = (size.ch / 2, work.bottom - work.top);
-        let free = |c: Rect| (work.bottom - c.bottom).max(c.top - work.top) - 2 * gap;
-        let h = view::height(&self.deck, &size, caret.map_or(tall * 4 / 5, free).max(tall / 2));
-        let w = size.w;
-        let (x, y) = if covered { beside(window, work, (w, h)) } else { place(caret, window, work, (w, h), gap) };
-
-        let Some(ink) = Ink::new(w, h, &size) else { return };
+        let (size, theme) = (theme::size(screen.dpi), theme(&Hive::default()));
+        if self.fonts.as_ref().is_none_or(|f| f.0 != size) {
+            self.fonts = Some((size, Fonts::new(&size)));
+        }
+        let anchor = Anchor { caret, window, work: screen.work, covered };
+        let Some(ink) = Ink::new(size.w, view::height(&self.deck, false, &size, anchor.room(&size))) else { return };
         let mut panel = Panel::open(&self.deck);
         let admin = !target.is_null() && out_of_reach(target);
         panel.note = match self.clips.stuck_on() {
             Some(who) => Some(format!("{who} is blocking the clipboard")),
-            None if !self.win_v && cfg!(not(test)) => Some("explorer still has win+v, sign out once".into()),
-            None if admin => Some("admin window, press ctrl+v there yourself".into()),
+            None if !self.win_v && cfg!(not(test)) => Some("Explorer still has Win+V, sign out once".into()),
+            None if admin => Some("Runs as admin, press Ctrl+V there yourself".into()),
             None => None,
         };
         let mut mouse = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut mouse) };
-        let page = view::page(&mut panel, &self.deck, &size, h);
         self.up = Some(Up {
             target,
             admin,
             layout: unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut())) },
             grab: Grab::new(self.hwnd),
-            canvas: Canvas::new(w, h),
             size,
+            theme,
+            anchor,
+            page: Page::default(),
             panel,
-            page,
             ink,
             inside: Inside::Loading,
             inside_of: 0,
             mouse: (mouse.x, mouse.y),
+            hot: None,
             pressed: None,
             wheel: 0,
             riding: win_down(),
@@ -242,15 +280,24 @@ impl App {
             v_down: down(VK_V),
         });
         unsafe {
-            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+            let line = theme.line.swap_bytes() >> 8;
+            DwmSetWindowAttribute(self.hwnd, DWMWA_BORDER_COLOR as u32, &raw const line as _, 4);
             SetTimer(self.hwnd, TICK, 15, None);
         }
+        self.put();
         self.draw();
         // after the panel is on the screen, nobody is that fast with the next key
         if let Some(up) = &mut self.up {
             up.grab.take(up.layout);
         }
         watch_mouse(self.hwnd, true);
+    }
+
+    /// Puts the window where it belongs, as tall as the picture for it.
+    fn put(&mut self) {
+        let Some(up) = &self.up else { return };
+        let ((x, y), w, h) = (up.anchor.place(&up.size, up.ink.h), up.size.w, up.ink.h);
+        unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS) };
     }
 
     fn close(&mut self, vk: Option<u16>) {
@@ -341,20 +388,38 @@ impl App {
 
     fn draw(&mut self) {
         let Some(up) = &mut self.up else { return };
-        let h = up.canvas.h;
+        let h = view::height(&self.deck, up.panel.look, &up.size, up.anchor.room(&up.size));
+        if h != up.ink.h
+            && let Some(ink) = Ink::new(up.size.w, h)
+        {
+            up.ink = ink;
+            self.put();
+        }
+        let (Some(up), Some((_, fonts))) = (&mut self.up, &self.fonts) else { return };
+        let h = up.ink.h;
         if let (true, Some(spot)) = (up.panel.look, up.panel.selected())
             && let (Some(card), Some(path)) = (self.deck.get(spot), self.deck.path(spot))
             && up.inside_of != card.at
         {
             (up.inside, up.inside_of) = (Inside::Loading, card.at);
-            let letters = up.size.inside(h);
-            let pixels = ((letters.0 * up.size.cw) as u32, (letters.1 * up.size.ch) as u32);
-            self.clips.ask(Job::Look { at: card.at, path, letters, pixels });
+            let room = up.size.inside(h);
+            self.clips.ask(Job::Look { at: card.at, path, size: up.size, room: (room.w(), room.h()) });
         }
-        up.page = view::page(&mut up.panel, &self.deck, &up.size, h);
+        let ruler = |face, text: &str| fonts.width(face, text);
+        up.page = view::page(&mut up.panel, &self.deck, &up.size, h, &ruler);
         view::clamp_look(&mut up.panel, &up.inside);
-        let foreign = view::draw(&mut up.canvas, &up.page, &up.panel, &self.deck, &up.size, now(), &up.inside);
-        up.ink.draw(&up.canvas, &foreign);
+        let view = View {
+            deck: &self.deck,
+            panel: &up.panel,
+            size: &up.size,
+            theme: &up.theme,
+            inside: &up.inside,
+            hot: up.hot,
+            now: now(),
+            ruler: &ruler,
+            frame: !self.round,
+        };
+        up.ink.draw(&view.draw(&up.page), fonts);
         unsafe {
             let dc = GetDC(self.hwnd);
             up.ink.show(dc);
@@ -379,16 +444,20 @@ impl App {
         if std::mem::replace(&mut up.mouse, mouse) == mouse {
             return;
         }
-        if let Some(Hit::Card(spot)) = view::hit(&up.page, &up.panel, &up.size, x, y)
-            && up.panel.select(spot)
-        {
+        let hit = view::hit(&up.page, x, y);
+        let hot = if let Some(Hit::Key(key)) = hit { Some(key) } else { None };
+        let changed = std::mem::replace(&mut up.hot, hot) != hot;
+        if matches!(hit, Some(Hit::Card(spot)) if up.panel.select(spot)) || changed {
             self.draw();
         }
+        // or the hint stays lit when the mouse goes away
+        let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+        unsafe { TrackMouseEvent(&mut track) };
     }
 
     fn button(&mut self, x: i32, y: i32, pressed: bool) {
         let Some(up) = &mut self.up else { return };
-        let hit = view::hit(&up.page, &up.panel, &up.size, x, y);
+        let hit = view::hit(&up.page, x, y);
         if pressed {
             up.pressed = hit;
         } else if hit.is_some() && up.pressed.take() == hit {
@@ -519,7 +588,8 @@ fn watch_mouse(hwnd: HWND, on: bool) {
     unsafe { RegisterRawInputDevices(&mouse, 1, size_of_val(&mouse) as u32) };
 }
 
-fn window() -> io::Result<HWND> {
+/// The panel's window, and whether Windows draws its corners round.
+fn window() -> io::Result<(HWND, bool)> {
     let name = wide(CLASS);
     unsafe {
         let class = WNDCLASSW {
@@ -535,11 +605,15 @@ fn window() -> io::Result<HWND> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // no round corners, no fading in
-        for (what, value) in [(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND), (DWMWA_TRANSITIONS_FORCEDISABLED, 1)] {
-            DwmSetWindowAttribute(hwnd, what as u32, &raw const value as _, 4);
+        let set = |what: DWMWINDOWATTRIBUTE, value: i32| DwmSetWindowAttribute(hwnd, what as u32, &raw const value as _, 4) == 0;
+        // no fading in, it should just be there
+        set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        let round = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+        if !round {
+            // the shadow comes with the corners on 11, on 10 it has to be asked for
+            SetClassLongPtrW(hwnd, GCL_STYLE, CS_DROPSHADOW as isize);
         }
-        Ok(hwnd)
+        Ok((hwnd, round))
     }
 }
 

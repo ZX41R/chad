@@ -8,6 +8,24 @@ pub struct Rect {
     pub bottom: i32,
 }
 
+impl Rect {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { left: x, top: y, right: x + w, bottom: y + h }
+    }
+
+    pub fn w(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn h(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn has(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+}
+
 /// Under the caret if that is known, over it when there is no room below, otherwise
 /// in the middle of the window. Always inside `work`, the screen without the taskbar.
 pub fn place(caret: Option<Rect>, window: Rect, work: Rect, (w, h): (i32, i32), gap: i32) -> (i32, i32) {

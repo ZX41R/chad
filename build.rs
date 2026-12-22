@@ -1,59 +1,11 @@
-//! Packs the Terminus BDF files into one blob, and makes the icon and the version info.
-//!
-//! The blob, src/font.rs reads it back:
-//!
-//!   u16 count, then count code points (u16, sorted)
-//!   per size: u8 width, u8 height, u32 bytes of rows
-//!             count entries of u16 where its rows start, u8 blank rows on top, u8 rows
-//!             the rows, a 0 bit for the same as above, or a 1 and width bits
+//! Makes the icon and the version info, the way rc.exe would.
 
-use std::{collections::BTreeMap, env, fs, path::Path};
-
-const SIZES: [u32; 5] = [16, 20, 24, 28, 32];
-
-/// Scripts that need shaping or right to left order are left to Windows, and so
-/// are combining marks. Braille is 256 glyphs nobody would miss.
-fn keep(code: u32) -> bool {
-    !matches!(code, 0..=0x1f | 0x7f..=0x9f | 0x300..=0x36f | 0x590..=0x8ff | 0x2800..=0x28ff | 0xe000..=0xffff)
-}
+use std::{env, fs, path::Path};
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=assets");
-
-    let fonts: Vec<_> = SIZES.iter().map(|s| bdf(&format!("assets/ter-u{s}n.bdf"))).collect();
-    let codes: Vec<u32> = fonts[0].glyphs.keys().copied().filter(|c| keep(*c)).collect();
-
-    let mut out = Vec::new();
-    out.extend((codes.len() as u16).to_le_bytes());
-    codes.iter().for_each(|c| out.extend((*c as u16).to_le_bytes()));
-
-    for font in &fonts {
-        // A, Alpha and the Cyrillic A are the same picture, once is enough
-        let (mut table, mut bytes, mut seen) = (Vec::new(), Vec::new(), BTreeMap::new());
-        for code in &codes {
-            let rows = &font.glyphs[code];
-            let top = rows.iter().take_while(|r| **r == 0).count();
-            let end = rows.iter().rposition(|r| *r != 0).map_or(top, |i| i + 1);
-            let rows = &rows[top..end];
-            let at = *seen.entry(rows).or_insert_with(|| {
-                let at = bytes.len();
-                bytes.extend(squeeze(rows, font.width));
-                at
-            });
-            table.extend(u16::try_from(at).unwrap().to_le_bytes());
-            table.extend([top as u8, rows.len() as u8]);
-        }
-        out.extend([font.width as u8, font.height as u8]);
-        out.extend((bytes.len() as u32).to_le_bytes());
-        out.extend(table);
-        out.extend(bytes);
-    }
-    let dir = env::var("OUT_DIR").unwrap();
-    fs::write(Path::new(&dir).join("font.bin"), out).unwrap();
-
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        let res = Path::new(&dir).join("chad.res");
+        let res = Path::new(&env::var("OUT_DIR").unwrap()).join("chad.res");
         fs::write(&res, resources()).unwrap();
         println!("cargo::rustc-link-arg-bins={}", res.display());
     }
@@ -66,8 +18,8 @@ fn resources() -> Vec<u8> {
     let mut group = words(&[0, 1, sizes.len() as u16]);
     for (i, size) in sizes.into_iter().enumerate() {
         let image = icon(size);
-        group.extend([size as u8, size as u8, 2, 0]);
-        group.extend(words(&[1, 1]));
+        group.extend([size as u8, size as u8, 0, 0]);
+        group.extend(words(&[1, 32]));
         group.extend((image.len() as u32).to_le_bytes());
         group.extend(words(&[i as u16 + 1]));
         out.extend(resource(3, i as u16 + 1, &image));
@@ -88,30 +40,104 @@ fn resource(kind: u16, name: u16, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A card with a cut corner and C, H, A and D punched into it. Two colors and a mask.
+/// A clipboard. Laid out on a grid of 16 and moved to whole pixels at every size, so
+/// the small ones stay sharp.
 fn icon(size: i32) -> Vec<u8> {
-    // on a grid of 16: columns at 1, 5, 9 and 13, the zone row on top, then rows 3, 8, 1 and 4
-    let holes = [(1, 2), (5, 2), (9, 2), (13, 2), (1, 7), (5, 12), (9, 5), (13, 8)];
+    // left, top, right, bottom, how round, colour at the top and at the bottom
+    let shapes = [
+        (2, 2, 14, 16, 24, 0x2a8de8, 0x0067c0),
+        (4, 5, 12, 14, 8, 0xffffff, 0xeef5fc),
+        (5, 7, 11, 8, 0, 0x8fbce6, 0x8fbce6),
+        (5, 9, 11, 10, 0, 0x8fbce6, 0x8fbce6),
+        (5, 11, 9, 12, 0, 0x8fbce6, 0x8fbce6),
+        (5, 0, 11, 4, 16, 0xe6ebf2, 0xb4bfcc),
+    ];
     let at = |n: i32| (n * size + 8) / 16;
-    let hole = |x: i32, y: i32| holes.iter().any(|(hx, hy)| (at(*hx)..at(hx + 2)).contains(&x) && (at(*hy)..at(hy + 2)).contains(&y));
-    let outside = |x: i32, y: i32| x + y < at(3);
-    let plane = |bit: &dyn Fn(i32, i32) -> bool| {
-        let stride = (size as usize).div_ceil(32) * 4;
-        let mut rows = vec![0u8; stride * size as usize];
-        for y in 0..size {
-            for x in (0..size).filter(|x| bit(*x, y)) {
-                rows[(size - 1 - y) as usize * stride + x as usize / 8] |= 0x80 >> (x % 8);
+    let mut rows = Vec::new();
+    let mut above = vec![0u8; size as usize * 4];
+    for y in 0..size {
+        let mut row = Vec::new();
+        for x in 0..size {
+            let mut px = [0f32; 4];
+            for (left, top, right, bottom, round, from, to) in shapes {
+                let (left, top, right, bottom) = (at(left), at(top), at(right), at(bottom));
+                if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                    continue;
+                }
+                let radius = (round * size) as f32 / 256.0;
+                let dx = (radius - (x - left) as f32 - 0.5).max(radius - (right - x) as f32 + 0.5);
+                let dy = (radius - (y - top) as f32 - 0.5).max(radius - (bottom - y) as f32 + 0.5);
+                let part = if dx <= 0.0 || dy <= 0.0 { 1.0 } else { (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) };
+                let down = (y - top) as f32 / (bottom - top) as f32;
+                let color = |shift: i32| {
+                    let one = |c: i32| (c >> shift & 0xff) as f32;
+                    one(from) + (one(to) - one(from)) * down
+                };
+                let alpha = part + px[3] * (1.0 - part);
+                for (i, shift) in [16, 8, 0].into_iter().enumerate() {
+                    px[i] = (color(shift) * part + px[i] * px[3] * (1.0 - part)) / alpha.max(0.001);
+                }
+                px[3] = alpha;
+            }
+            row.extend([px[0].round() as u8, px[1].round() as u8, px[2].round() as u8, (px[3] * 255.0).round() as u8]);
+        }
+        // what changed since the row above is mostly nothing, which packs well
+        rows.push(2);
+        rows.extend(row.iter().zip(&above).map(|(a, b)| a.wrapping_sub(*b)));
+        above = row;
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let body = [kind, data].concat();
+        out.extend(&body);
+        out.extend((!body.iter().fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))).to_be_bytes());
+    };
+    let side = (size as u32).to_be_bytes();
+    chunk(b"IHDR", &[&side[..], &side, &[8, 6, 0, 0, 0]].concat());
+    chunk(b"IDAT", &squeeze(&rows));
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// Deflate with nothing but "the same as one pixel ago" and the fixed code table. Flat
+/// shapes need no more than that.
+fn squeeze(data: &[u8]) -> Vec<u8> {
+    let (mut bits, mut out) = (Vec::<bool>::new(), vec![0x78, 0x01]);
+    let low_first = |bits: &mut Vec<bool>, value: u32, count: u32| bits.extend((0..count).map(|i| value >> i & 1 == 1));
+    let high_first = |bits: &mut Vec<bool>, value: u32, count: u32| bits.extend((0..count).rev().map(|i| value >> i & 1 == 1));
+    let symbol = |bits: &mut Vec<bool>, s: u32| match s {
+        0..=143 => high_first(bits, 0x30 + s, 8),
+        144..=255 => high_first(bits, 0x190 + s - 144, 9),
+        256..=279 => high_first(bits, s - 256, 7),
+        _ => high_first(bits, 0xc0 + s - 280, 8),
+    };
+    low_first(&mut bits, 0b011, 3);
+    let mut i = 0;
+    while i < data.len() {
+        let same = if i < 4 { 0 } else { (i..data.len()).take(258).take_while(|j| data[*j] == data[*j - 4]).count() as u32 };
+        if same < 4 {
+            symbol(&mut bits, data[i] as u32);
+            i += 1;
+            continue;
+        }
+        match same {
+            258 => symbol(&mut bits, 285),
+            4..=10 => symbol(&mut bits, 254 + same),
+            _ => {
+                // every four codes the steps between them double
+                let extra = (same - 3).ilog2() - 2;
+                symbol(&mut bits, 257 + 4 * extra + (same - 3 >> extra));
+                low_first(&mut bits, same - 3 & (1 << extra) - 1, extra);
             }
         }
-        rows
-    };
-    let mut out = Vec::new();
-    for n in [40, size, size * 2, 1 | 1 << 16, 0, 0, 0, 0, 0, 0] {
-        out.extend(n.to_le_bytes());
+        high_first(&mut bits, 3, 5);
+        i += same as usize;
     }
-    out.extend([0, 0, 0, 0, 0xcc, 0xe1, 0xe9, 0]);
-    out.extend(plane(&|x, y| !outside(x, y) && !hole(x, y)));
-    out.extend(plane(&outside));
+    symbol(&mut bits, 256);
+    out.extend(bits.chunks(8).map(|byte| byte.iter().enumerate().fold(0u8, |out, (i, bit)| out | (*bit as u8) << i)));
+    let (a, b) = data.iter().fold((1u32, 0u32), |(a, b), d| { let a = (a + *d as u32) % 65521; (a, (b + a) % 65521) });
+    out.extend((b << 16 | a).to_be_bytes());
     out
 }
 
@@ -162,51 +188,6 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
 <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility>
 <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness></windowsSettings></application>
+<dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
 </assembly>
 "#;
-
-struct Bdf {
-    width: u32,
-    height: u32,
-    glyphs: BTreeMap<u32, Vec<u32>>,
-}
-
-fn bdf(path: &str) -> Bdf {
-    let text = fs::read_to_string(path).unwrap();
-    let mut font = Bdf { width: 0, height: 0, glyphs: BTreeMap::new() };
-    let (mut code, mut rows, mut reading) = (0, Vec::new(), false);
-    for line in text.lines() {
-        let mut words = line.split_whitespace();
-        match words.next() {
-            Some("FONTBOUNDINGBOX") => {
-                font.width = words.next().unwrap().parse().unwrap();
-                font.height = words.next().unwrap().parse().unwrap();
-            }
-            Some("ENCODING") => code = words.next().unwrap().parse().unwrap(),
-            Some("BITMAP") => reading = true,
-            Some("ENDCHAR") => {
-                reading = false;
-                assert_eq!(rows.len() as u32, font.height, "{path}: glyph {code:#x} is not a full cell");
-                font.glyphs.insert(code, std::mem::take(&mut rows));
-            }
-            Some(hex) if reading => {
-                let spare = hex.len() as u32 * 4 - font.width;
-                rows.push(u32::from_str_radix(hex, 16).unwrap() >> spare);
-            }
-            _ => {}
-        }
-    }
-    font
-}
-
-fn squeeze(rows: &[u32], width: u32) -> Vec<u8> {
-    let mut bits = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let same = i > 0 && rows[i - 1] == *row;
-        bits.push(!same);
-        if !same {
-            bits.extend((0..width).rev().map(|x| row >> x & 1 != 0));
-        }
-    }
-    bits.chunks(8).map(|byte| byte.iter().enumerate().fold(0, |out, (i, bit)| out | (*bit as u8) << (7 - i))).collect()
-}

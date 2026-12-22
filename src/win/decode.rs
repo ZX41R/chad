@@ -102,7 +102,7 @@ mod tests {
         let out = to_dib(PNG).unwrap();
         assert_eq!(out[40..], [0, 0, 255, 255, 255, 255, 255, 128]);
         let d = Dib::parse(&out).unwrap();
-        assert_eq!((d.w, d.h, d.gray(1, 0)), (2, 1, 255));
+        assert_eq!((d.w, d.h, d.color(1, 0)), (2, 1, 0xffff_ffff));
     }
 
     #[test]
@@ -115,7 +115,7 @@ mod tests {
         file.extend(crate::dib::tests::dib(1, 2, 24, 0, 0, &[], &[0, 0, 0, 0, 255, 255, 255, 0]));
         let out = to_dib(&file).unwrap();
         let d = Dib::parse(&out).unwrap();
-        assert_eq!((d.gray(0, 0), d.gray(0, 1)), (255, 0));
+        assert_eq!((d.color(0, 0), d.color(0, 1)), (0xffff_ffff, 0xff00_0000));
     }
 
     #[test]

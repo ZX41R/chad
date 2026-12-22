@@ -1,17 +1,19 @@
 //! Reads the clipboard and puts things back on it.
 
-use super::{program, wide};
+use super::{
+    source::{Source, Sources},
+    theme, wide,
+};
 use crate::{
     clip::{Body, Format, Head},
     dib::Dib,
-    dither::{dither, fit},
-    view::THUMB,
+    image::thumb,
 };
 use std::{thread::sleep, time::Duration};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND},
     System::{DataExchange::*, Memory::*},
-    UI::WindowsAndMessaging::GetForegroundWindow,
+    UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::GetForegroundWindow},
 };
 
 const BITMAP: u32 = 2;
@@ -34,6 +36,7 @@ pub struct Board {
     allowed: u32,
     /// Goes along with everything we write, so it does not come back as a new clip.
     ours: u32,
+    sources: Sources,
 }
 
 /// Holds the clipboard open and lets go when dropped.
@@ -104,6 +107,7 @@ impl Board {
             private: [format("ExcludeClipboardContentFromMonitorProcessing"), format("Clipboard Viewer Ignore")],
             allowed: format("CanIncludeInClipboardHistory"),
             ours: format("chad"),
+            sources: Sources::new(theme::size(unsafe { GetDpiForSystem() }).px(16)),
         }
     }
 
@@ -113,10 +117,10 @@ impl Board {
             let open = Open::new(self.hwnd, 12)?;
             let raw = self.collect(&open)?;
             let owner = unsafe { GetClipboardOwner() };
-            (program(if owner.is_null() { unsafe { GetForegroundWindow() } } else { owner }), raw)
+            (self.sources.of(if owner.is_null() { unsafe { GetForegroundWindow() } } else { owner }), raw)
         };
         // the clipboard is closed again, the slow part keeps nobody waiting
-        self.build(raw, &from)
+        self.build(raw, from)
     }
 
     /// Asks only for what will be kept. Some programs draw or convert on demand and take their time.
@@ -142,7 +146,7 @@ impl Board {
         Some(want.into_iter().filter(|f| has(*f)).filter_map(|f| Some((f, open.get(f)?))).collect())
     }
 
-    fn build(&self, mut raw: Vec<(u32, Vec<u8>)>, from: &str) -> Option<(Head, Body)> {
+    fn build(&self, mut raw: Vec<(u32, Vec<u8>)>, from: Source) -> Option<(Head, Body)> {
         for (format, data) in &mut raw {
             // blocks are rounded up, so there can be junk after the end
             let end = match *format {
@@ -154,17 +158,11 @@ impl Board {
         }
         let (format, data) = raw.first()?;
         let head = match *format {
-            TEXT => Head::text(&utf16(data), from)?,
-            FILES => Head::files(&paths(data)?, from)?,
-            _ => {
-                let bitmap = Dib::parse(data);
-                let (size, thumb) = bitmap.map_or(Default::default(), |d| {
-                    let size = (d.w, d.h);
-                    (size, dither(size, |x, y| d.gray(x, y), fit(size, THUMB)))
-                });
-                Head::image(size, data, thumb, from)
-            }
+            TEXT => Head::text(&utf16(data), &from.name)?,
+            FILES => Head::files(&paths(data)?, &from.name)?,
+            _ => picture(data, Dib::parse(data), &from.name),
         };
+        let head = Head { icon: from.icon, ..head };
         let name = |format: u32| match format {
             f if f == self.html => Format::Name("HTML Format".into()),
             f if f == self.rtf => Format::Name("Rich Text Format".into()),
@@ -206,6 +204,13 @@ impl Board {
 pub fn text_of(body: &Body) -> Option<String> {
     let text = body.get(&Format::Number(TEXT)).map(|t| utf16(&t[..t.len().min(8 << 20)]));
     text.or_else(|| Some(paths(body.get(&Format::Number(FILES))?)?.join("\n")))
+}
+
+/// What the list shows of a picture.
+pub fn picture(data: &[u8], picture: Option<Dib>, from: &str) -> Head {
+    let size = picture.as_ref().map_or((0, 0), |p| (p.w, p.h));
+    let tall = theme::size(unsafe { GetDpiForSystem() }).thumb() as u32;
+    Head::image(size, data, picture.map(|p| thumb(size, |x, y| p.color(x, y), tall)), from)
 }
 
 pub fn picture_of(body: &Body) -> Option<Dib<'_>> {
@@ -330,9 +335,10 @@ mod tests {
         let bitmap = dib(200, 100, 32, 0, 0, &[], &pixels);
         p.copy(&[(8, &bitmap)]);
         let (head, body) = p.read().unwrap();
-        assert_eq!((head.kind, head.pixels, head.line.as_str()), (Kind::Image, (200, 100), "image 200 x 100"));
-        assert_eq!((head.thumb.w, head.thumb.h), (144, 72));
-        assert!(head.thumb.get(10, 10) && !head.thumb.get(130, 10));
+        assert_eq!((head.kind, head.pixels, head.line.as_str()), (Kind::Image, (200, 100), "200 x 100"));
+        let thumb = head.thumb.unwrap();
+        assert_eq!(thumb.w, thumb.h * 2);
+        assert_eq!((thumb.px[0], thumb.px[thumb.w as usize - 1]), (0xffff_ffff, 0xff00_0000));
         assert_eq!(body.0.len(), 1);
         assert!(Board::new(p.hwnd).write(&body, false));
         assert!(p.paste(8).unwrap().starts_with(&bitmap));

@@ -1,103 +1,63 @@
-//! Decides who draws a line of text, the built in font or Windows.
+//! Breaks text into lines.
 
-use crate::font;
+/// Invisible, for text that starts with a letter from the other direction.
+const LEFT_TO_RIGHT: char = '\u{200e}';
+const RIGHT_TO_LEFT: char = '\u{200f}';
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cell {
-    pub c: char,
-    /// 1, or 2 for the wide ones.
-    pub width: i32,
-    /// Whether the built in font has it.
-    pub known: bool,
-}
-
-/// The line as cells, or nothing when it has to be drawn in one piece: Arabic and
-/// Hebrew run right to left, others join or stack their letters.
-pub fn cells(text: &str) -> Option<Vec<Cell>> {
-    let mut out = Vec::with_capacity(text.len());
-    for c in text.chars() {
-        match c as u32 {
-            _ if font::has(c) => out.push(Cell { c, width: 1, known: true }),
-            0x300..=0x36f | 0x590..=0x109f | 0x1780..=0x18af | 0x1a00..=0x1cff | 0x20d0..=0x20ff | 0xa800..=0xabff => return None,
-            _ if backwards(c) => return None,
-            // variation selectors and skin tones change the character before them
-            0xfe00..=0xfe0f | 0x1f3fb..=0x1f3ff | 0xe0000..=0xe0fff => {}
-            _ => out.push(Cell { c, width: if wide(c) { 2 } else { 1 }, known: false }),
-        }
-    }
-    Some(out)
-}
-
-/// The first letter decides.
+/// The first letter decides, or one of the marks.
 pub fn right_to_left(text: &str) -> bool {
-    text.chars().find(|c| c.is_alphabetic()).is_some_and(backwards)
+    let first = text.chars().find(|c| c.is_alphabetic() || [LEFT_TO_RIGHT, RIGHT_TO_LEFT].contains(c));
+    first.is_some_and(|c| matches!(c as u32, 0x200f | 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefe | 0x10800..=0x10fff | 0x1e800..=0x1efff))
 }
 
-/// Breaks text into lines of at most `width` cells.
-pub fn wrap(text: &str, width: i32, max_lines: usize) -> Vec<String> {
+/// Lines that fit, broken between words where there are any. `fits` gets UTF-16, the way
+/// Windows has it, and whether it goes from right to left. It says how much has room.
+pub fn wrap(text: &str, max_lines: usize, fits: impl Fn(&[u16], bool) -> usize) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let (mut row, mut used) = (String::new(), 0);
-        for c in line.chars().flat_map(|c| std::iter::repeat_n(if c == '\t' { ' ' } else { c }, if c == '\t' { 4 } else { 1 })) {
-            if c.is_control() {
-                continue;
+        // no line is that wide, and measuring all of a huge one again and again takes forever
+        let units: Vec<u16> = line.replace('\t', "    ").chars().filter(|c| !c.is_control()).flat_map(|c| c.encode_utf16(&mut [0; 2]).to_vec()).collect();
+        let mut rest = &units[..];
+        let right = right_to_left(line);
+        let whole = |part: &[u16]| {
+            let part = String::from_utf16_lossy(part);
+            match (right, right_to_left(&part)) {
+                (true, false) => format!("{RIGHT_TO_LEFT}{part}"),
+                (false, true) => format!("{LEFT_TO_RIGHT}{part}"),
+                _ => part,
             }
-            let cells = if wide(c) { 2 } else { 1 };
-            if used + cells > width {
-                out.push(std::mem::take(&mut row));
-                used = 0;
+        };
+        loop {
+            if out.len() == max_lines {
+                return out;
             }
-            row.push(c);
-            used += cells;
-        }
-        out.push(row);
-        if out.len() >= max_lines {
-            break;
+            let near = &rest[..rest.len().min(1000)];
+            let mut n = fits(near, right).clamp(1, near.len().max(1));
+            if n >= rest.len() {
+                out.push(whole(rest));
+                break;
+            }
+            let space = rest[..=n].iter().rposition(|u| *u == ' ' as u16).filter(|at| *at > 0);
+            if space.is_none() && (0xd800..0xdc00).contains(&rest[n - 1]) {
+                n = if n == 1 { 2 } else { n - 1 };
+            }
+            let (end, next) = space.map_or((n, n), |at| (at, at + 1));
+            out.push(whole(&rest[..end]));
+            rest = &rest[next..];
+            if rest.is_empty() {
+                break;
+            }
         }
     }
-    out.truncate(max_lines);
     out
-}
-
-fn backwards(c: char) -> bool {
-    matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefe | 0x10800..=0x10fff | 0x1e800..=0x1efff)
-}
-
-fn wide(c: char) -> bool {
-    !font::has(c)
-        && matches!(c as u32, 0x1100..=0x115f | 0x2300..=0x27bf | 0x2b00..=0x2bff | 0x2e80..=0xa4cf | 0xac00..=0xd7a3
-            | 0xf900..=0xfaff | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0xffe0..=0xffe6 | 0x1f000..=0x1faff | 0x20000..=0x3fffd)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn shape(s: &str) -> Option<Vec<(i32, bool)>> {
-        cells(s).map(|v| v.iter().map(|c| (c.width, c.known)).collect())
-    }
-
-    #[test]
-    fn latin_is_one_cell_each_from_the_built_in_font() {
-        assert_eq!(shape("a\u{e9}\u{416}"), Some(vec![(1, true); 3]));
-    }
-
-    #[test]
-    fn chinese_and_emoji_take_two_cells_between_known_letters() {
-        assert_eq!(shape("a\u{4e2d}b"), Some(vec![(1, true), (2, false), (1, true)]));
-        assert_eq!(shape("\u{1f600}\u{2705}"), Some(vec![(2, false); 2]));
-    }
-
-    #[test]
-    fn emoji_modifiers_take_no_room() {
-        assert_eq!(shape("\u{2764}\u{fe0f}\u{1f44d}\u{1f3fd}").unwrap().len(), 2);
-    }
-
-    #[test]
-    fn scripts_that_join_or_run_backwards_stay_in_one_piece() {
-        for s in ["abc \u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{928}\u{92e}", "\u{e2a}\u{e27}", "e\u{301}"] {
-            assert_eq!(shape(s), None, "{s}");
-        }
+    fn four(text: &str) -> Vec<String> {
+        wrap(text, 99, |line, _| line.len().min(4))
     }
 
     #[test]
@@ -107,10 +67,56 @@ mod tests {
         assert!(!right_to_left("123"));
     }
 
+    /// A long sentence in Arabic can go on with an English word in the next line.
     #[test]
-    fn long_lines_wrap_and_tabs_become_spaces() {
-        assert_eq!(wrap("abcdef\r\n\tx\n\nz", 4, 99), ["abcd", "ef", "    ", "x", "", "z"]);
-        assert_eq!(wrap("\u{4e2d}\u{4e2d}\u{4e2d}", 4, 99), ["\u{4e2d}\u{4e2d}", "\u{4e2d}"]);
-        assert_eq!(wrap("a\nb\nc", 4, 2), ["a", "b"]);
+    fn a_line_keeps_the_direction_of_its_paragraph() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let lines = wrap("\u{645}\u{631}\u{62d} word 12\nword \u{645}\u{631}\u{62d}", 99, |l, right| {
+            seen.borrow_mut().push(right);
+            l.len().min(4)
+        });
+        assert_eq!(lines.iter().map(|l| right_to_left(l)).collect::<Vec<_>>(), [true, true, true, false, false], "{lines:?}");
+        assert_eq!(*seen.borrow(), [true, true, true, false, false]);
+        // the marks for it are invisible, and only there when needed
+        assert_eq!(lines, ["\u{645}\u{631}\u{62d}", "\u{200f}word", "\u{200f}12", "word", "\u{200e}\u{645}\u{631}\u{62d}"]);
+    }
+
+    #[test]
+    fn lines_break_between_words() {
+        assert_eq!(wrap("one two three", 99, |l, _| l.len().min(8)), ["one two", "three"]);
+        assert_eq!(four("ab cd"), ["ab", "cd"]);
+        // the space is right where the room ends
+        assert_eq!(four("abcd ef"), ["abcd", "ef"]);
+        assert_eq!(four("abcd "), ["abcd"]);
+    }
+
+    #[test]
+    fn a_word_that_is_too_long_gets_cut() {
+        assert_eq!(four("abcdefghij kl"), ["abcd", "efgh", "ij", "kl"]);
+    }
+
+    #[test]
+    fn line_breaks_and_blank_lines_stay() {
+        assert_eq!(four("a\r\n\nb\n"), ["a", "", "b"]);
+        assert!(four("").is_empty());
+    }
+
+    #[test]
+    fn tabs_become_spaces_and_control_characters_go() {
+        assert_eq!(wrap("\tx\u{7}y", 99, |l, _| l.len()), ["    xy"]);
+    }
+
+    #[test]
+    fn an_emoji_is_never_cut_in_half() {
+        let two = |text| wrap(text, 99, |l: &[u16], _| l.len().min(2));
+        assert_eq!(two("a\u{1f600}b"), ["a", "\u{1f600}", "b"]);
+        assert_eq!(wrap("\u{1f600}\u{1f600}", 99, |l, _| l.len().min(1)), ["\u{1f600}", "\u{1f600}"]);
+    }
+
+    #[test]
+    fn it_ends_even_when_nothing_fits_and_after_enough_lines() {
+        assert_eq!(wrap("abc", 99, |_, _| 0), ["a", "b", "c"]);
+        assert_eq!(wrap("a\nb\nc", 2, |l, _| l.len()), ["a", "b"]);
+        assert_eq!(wrap(&"x".repeat(5_000_000), 3, |l, _| l.len().min(4)).len(), 3);
     }
 }
