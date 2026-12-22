@@ -560,7 +560,7 @@ mod tests {
         items.iter().filter_map(|i| if let Item::Text { face, text, .. } = i { (*face != Face::Glyph).then_some(&**text) } else { None }).collect()
     }
 
-    fn text<'a>(items: &'a [Item], wanted: &str) -> (Rect, u32, Side) {
+    fn text(items: &[Item], wanted: &str) -> (Rect, u32, Side) {
         items.iter().find_map(|i| match i { Item::Text { at, color, side, text, .. } if text == wanted => Some((*at, *color, *side)), _ => None }).unwrap_or_else(|| panic!("no {wanted:?} in {:?}", words(items)))
     }
 
