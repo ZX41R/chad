@@ -9,7 +9,7 @@
 //!   old-*          cards whose key Windows would not open any more
 
 use super::{
-    app::{App, CLASS, QUIT, RETRY, SHOW},
+    app::{App, CLASS, QUIT, SHOW},
     ask::ask,
     launch, now,
     registry::Hive,
@@ -68,9 +68,8 @@ fn alone(name: &str) -> bool {
 fn bring_up(own: &Path) -> bool {
     if find().is_null() {
         launch(&format!("\"{}\" run", own.display()));
-        wait(|| !find().is_null());
     }
-    !find().is_null()
+    wait(5, || !find().is_null())
 }
 
 /// Somebody opened chad.exe by hand.
@@ -89,9 +88,13 @@ fn start(home: &Path) {
             tell("THAT DID NOT WORK", &[&e.to_string(), "", "Windows keeps Win+V."]);
             return;
         }
-        restart_explorer(|| poke(RETRY));
-        // the new desktop still shuffles the focus around for a moment
-        sleep(Duration::from_millis(1200));
+        restart_explorer();
+        if !wait(15, has_win_v) {
+            let _ = quit();
+            give_back(&hive);
+            tell("THAT DID NOT WORK", &["Explorer does not let go of Win+V on this Windows.", "", "Everything is back the way it was."]);
+            return;
+        }
     } else {
         // a running one holds on to its file
         let updated = if exe == own { Ok(()) } else { quit().and_then(|()| put(&own, &fs::read(&exe)?)) };
@@ -145,7 +148,7 @@ fn undo(home: &Path) {
         if let Some(Err(e)) = windows_pins().map(|pinned| restore_pins(home, &pinned)) {
             tell("WINDOWS DID NOT GET ITS PINS BACK", &[&e.to_string(), "", "They are in %LOCALAPPDATA%\\chad\\windows-pins."]);
         }
-        restart_explorer(|| ());
+        restart_explorer();
     }
 }
 
@@ -184,11 +187,20 @@ fn poke(message: u32) {
     }
 }
 
-fn wait(done: impl Fn() -> bool) {
+fn has_win_v() -> bool {
+    unsafe { GetWindowLongPtrW(find(), GWLP_USERDATA) == 1 }
+}
+
+/// Whether it happened in time.
+fn wait(seconds: u64, done: impl Fn() -> bool) -> bool {
     let started = Instant::now();
-    while !done() && started.elapsed() < Duration::from_secs(5) {
+    while !done() {
+        if started.elapsed() > Duration::from_secs(seconds) {
+            return false;
+        }
         sleep(Duration::from_millis(20));
     }
+    true
 }
 
 /// Ends a running chad and waits until its file is free.

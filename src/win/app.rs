@@ -38,9 +38,9 @@ pub const CLASS: &str = "chad";
 pub const SHOW: u32 = WM_APP + 1;
 pub const QUIT: u32 = WM_APP + 2;
 const NEWS: u32 = WM_APP + 3;
-/// Try to get Win+V again.
-pub const RETRY: u32 = WM_APP + 4;
+const EXPLORER_IS_BACK: u32 = WM_APP + 4;
 const TICK: usize = 1;
+const TAKE_WIN_V: usize = 2;
 
 pub struct App {
     hwnd: HWND,
@@ -85,7 +85,16 @@ impl App {
         deck.pins.iter().chain(&deck.recent).for_each(|card| clock_after(card.at));
         let hwnd = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
-        Ok(App { hwnd, deck, clips, caret: Caret::new(), win_v: keys::take_win_v(hwnd), up: None, held: None })
+        let mut app = App { hwnd, deck, clips, caret: Caret::new(), win_v: false, up: None, held: None };
+        app.take_win_v();
+        Ok(app)
+    }
+
+    fn take_win_v(&mut self) {
+        unsafe { KillTimer(self.hwnd, TAKE_WIN_V) };
+        self.win_v = self.win_v || keys::take_win_v(self.hwnd);
+        // for setup, which runs in another process and has to know
+        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.win_v as isize) };
     }
 
     /// Until somebody posts QUIT.
@@ -107,6 +116,7 @@ impl App {
         match msg.message {
             _ if msg.hwnd != self.hwnd => return false,
             WM_HOTKEY => self.hotkey(w as i32, l as u32 & 0xffff, (l >> 16) as u16),
+            WM_TIMER if w == TAKE_WIN_V => self.take_win_v(),
             WM_TIMER => self.tick(),
             WM_PAINT => self.paint(),
             WM_MOUSEMOVE => self.hover(x, y, (msg.pt.x, msg.pt.y)),
@@ -120,7 +130,9 @@ impl App {
             }
             NEWS => self.news(),
             SHOW => self.show(),
-            RETRY => self.win_v |= keys::take_win_v(self.hwnd),
+            // Not right away. If Explorer still wants Win+V it has to get it now, and not
+            // at the next logon, when it comes first anyway and nobody would know why.
+            EXPLORER_IS_BACK if !self.win_v => _ = unsafe { SetTimer(self.hwnd, TAKE_WIN_V, 3000, None) },
             QUIT => unsafe { PostQuitMessage(0) },
             _ => return false,
         }
@@ -539,9 +551,8 @@ unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             0
         }
         _ => unsafe {
-            // a new Explorer, so Win+V may be free now
             if msg == *TASKBAR.get_or_init(|| RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())) {
-                PostMessageW(hwnd, RETRY, 0, 0);
+                PostMessageW(hwnd, EXPLORER_IS_BACK, 0, 0);
             }
             DefWindowProcW(hwnd, msg, w, l)
         },

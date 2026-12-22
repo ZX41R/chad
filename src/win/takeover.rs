@@ -205,9 +205,8 @@ fn timestamp(list: &str, id: &str) -> Option<u64> {
 }
 
 /// Explorer reads DisabledHotkeys when it starts. Asks it to close the way an
-/// installer does, then brings it back. `between` runs while there is none, which is a
-/// good moment to take Win+V. True once there is a desktop again.
-pub fn restart_explorer(between: impl Fn()) -> bool {
+/// installer does, then brings it back. True once there is a desktop again.
+pub fn restart_explorer() -> bool {
     unsafe {
         let mut id = 0;
         GetWindowThreadProcessId(GetShellWindow(), &mut id);
@@ -228,7 +227,6 @@ pub fn restart_explorer(between: impl Fn()) -> bool {
             RmGetList(session, &mut needed, &mut listed, null_mut(), &mut reasons);
             if needed > 0 && RmShutdown(session, 0, None) == 0 {
                 WaitForSingleObject(process, 10_000);
-                between();
                 RmRestart(session, 0, None);
             }
             RmEndSession(session);
