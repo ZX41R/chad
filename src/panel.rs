@@ -67,6 +67,8 @@ pub struct Panel {
     /// First line shown there.
     pub look_top: usize,
     pub armed: Option<Armed>,
+    /// Something to tell, shown where the hints are.
+    pub note: Option<&'static str>,
     /// First row shown of the pins and of the rest.
     pub top: (usize, usize),
     /// Rows that fit, for page up and page down.
@@ -176,8 +178,9 @@ impl Panel {
     fn char(&mut self, c: char, latin: char, deck: &Deck) -> Act {
         let mut text = match (self.search.take(), c) {
             (Some(text), _) => text,
-            (None, '1'..='9') => {
-                return match self.recent.get(c as usize - '1' as usize) {
+            // a French keyboard needs shift for the digit, so the bare key counts too
+            (None, _) if let Some(i) = [c, latin].iter().find_map(|c| c.to_digit(10)?.checked_sub(1)) => {
+                return match self.recent.get(i as usize) {
                     Some(i) => Act::Paste { spot: Spot::Recent(*i), plain: false },
                     None => Act::Nothing,
                 };
@@ -189,6 +192,15 @@ impl Panel {
         text.push(c);
         self.latin.push(latin);
         self.set_search(Some(text), deck)
+    }
+
+    /// Notches, down is positive.
+    pub fn wheel(&mut self, notches: i32) -> Act {
+        let step = |at: usize, by: i32| at.saturating_add_signed(by as isize);
+        if self.look {
+            return self.scroll(step(self.look_top, notches * 3));
+        }
+        self.go(step(self.sel, notches))
     }
 
     /// Call when the deck changed. `keep` is the card that should stay selected.
@@ -377,6 +389,33 @@ mod tests {
             p.key(Key::Char(c, l), &d);
         }
         assert_eq!(p.recent, [1]);
+    }
+
+    /// On a French keyboard the 1 key types & and needs shift for the digit.
+    #[test]
+    fn number_keys_work_on_a_french_keyboard() {
+        let t = Temp::new();
+        let d = deck(&t, &[], &["r1", "r2"]);
+        let mut p = Panel::open(&d);
+        assert_eq!(p.key(Key::Char('&', '1'), &d), PASTE(Spot::Recent(0)));
+        assert_eq!(p.key(Key::Char('2', '@'), &d), PASTE(Spot::Recent(1)));
+        assert_eq!(p.key(Key::Char('\u{e0}', '0'), &d), Act::Draw);
+        assert_eq!(p.search.as_deref(), Some("\u{e0}"));
+    }
+
+    #[test]
+    fn the_wheel_moves_the_selection_or_scrolls_the_look() {
+        let t = Temp::new();
+        let d = deck(&t, &[], &["r1", "r2", "r3"]);
+        let mut p = Panel::open(&d);
+        assert_eq!(p.wheel(1), Act::Draw);
+        assert_eq!(p.selected(), Some(Spot::Recent(1)));
+        assert_eq!((p.wheel(-1), p.wheel(-1)), (Act::Draw, Act::Nothing));
+        p.key(Key::Right, &d);
+        p.wheel(2);
+        assert_eq!((p.look_top, p.selected()), (6, Some(Spot::Recent(0))));
+        p.wheel(-5);
+        assert_eq!(p.look_top, 0);
     }
 
     #[test]

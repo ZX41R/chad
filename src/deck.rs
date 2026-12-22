@@ -153,6 +153,11 @@ impl Deck {
 
     /// Puts a card on top. An older copy of the same thing goes, and so does whatever no longer fits.
     pub fn insert(&mut self, card: Card) {
+        // one giant clip would push out everything else
+        if card.bytes > self.max_bytes / 4 {
+            let _ = remove_file(&path(&self.dir, 0, card.at));
+            return;
+        }
         for i in (0..self.recent.len()).rev() {
             if self.recent[i].head.same_as(&card.head) && self.recent[i].at != card.at {
                 let _ = self.remove(Spot::Recent(i));
@@ -188,6 +193,12 @@ impl Deck {
         self.pins.push(card);
         self.pins.sort_by_key(|c| c.slot);
         Ok(())
+    }
+
+    /// Pins a card that was just written, without it ever counting as a recent one.
+    pub fn adopt(&mut self, card: Card) -> io::Result<()> {
+        self.recent.push(card);
+        self.pin(self.recent.len() - 1).inspect_err(|_| _ = self.recent.pop())
     }
 
     pub fn unpin(&mut self, pin: usize, now: u64) -> io::Result<()> {
@@ -388,11 +399,35 @@ pub mod tests {
         let t = Temp::new();
         let mut d = open(&t);
         add(&mut d, &t, &"a".repeat(1000), 1);
-        d.max_bytes = d.recent[0].bytes * 2 + 10;
-        add(&mut d, &t, &"b".repeat(1000), 2);
-        add(&mut d, &t, &"c".repeat(1000), 3);
-        assert_eq!(d.recent.len(), 2);
-        assert!(d.recent[1].head.line.starts_with('b'));
+        d.max_bytes = d.recent[0].bytes * 4 + 10;
+        for (c, at) in ["b", "c", "d", "e"].iter().zip(2..) {
+            add(&mut d, &t, &c.repeat(1000), at);
+        }
+        assert_eq!(d.recent.len(), 4);
+        assert!(d.recent[3].head.line.starts_with('b'));
+    }
+
+    #[test]
+    fn a_giant_clip_does_not_push_everything_out() {
+        let t = Temp::new();
+        let mut d = open(&t);
+        add(&mut d, &t, "small", 1);
+        d.max_bytes = d.recent[0].bytes * 10;
+        add(&mut d, &t, &"x".repeat(5000), 2);
+        assert_eq!(lines(&d.recent), ["small"]);
+        assert_eq!(files(&t, "deck"), 1);
+    }
+
+    #[test]
+    fn an_adopted_card_goes_straight_to_the_pins() {
+        let t = Temp::new();
+        let mut d = open(&t);
+        d.max_cards = 1;
+        add(&mut d, &t, "newer", 50);
+        let card = write(&t.0, &Toy, Head::text("from long ago", "").unwrap(), &Body::default(), 3).unwrap();
+        d.adopt(card).unwrap();
+        assert_eq!((slots(&d), lines(&d.recent)), (vec![(1, "from long ago")], vec!["newer"]));
+        assert_eq!(slots(&open(&t)), slots(&d));
     }
 
     #[test]

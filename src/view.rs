@@ -250,6 +250,9 @@ pub fn hit(page: &Page, panel: &Panel, size: &Size, x: i32, y: i32) -> Option<Hi
     if !(page.h - size.footer() + 1..page.h - size.unit()).contains(&y) {
         return None;
     }
+    if panel.armed.is_some() || panel.note.is_some() {
+        return None;
+    }
     let mut at = size.right();
     for (label, key) in hints(panel).into_iter().rev() {
         let left = at - label.len() as i32 * size.cw;
@@ -451,10 +454,11 @@ impl Pen<'_> {
         let end = if typed.is_empty() { end } else { self.line(end, y, right - cw, typed, [BONE, DIM, BLACK]) };
         self.c.fill(end, y, cw, self.size.ch, BONE);
 
-        let (words, color) = match panel.armed {
-            Some(Armed::RemovePin) => ("del again removes this pin".into(), RED),
-            Some(Armed::Clear) => (format!("shift+del again clears {} cards", deck.recent.len()), RED),
-            None => (hints(panel).iter().map(|h| h.0).collect::<Vec<_>>().join("  "), MID),
+        let (words, color) = match (panel.armed, panel.note) {
+            (Some(Armed::RemovePin), _) => ("del again removes this pin".into(), RED),
+            (Some(Armed::Clear), _) => (format!("shift+del again clears {} cards", deck.recent.len()), RED),
+            (None, Some(note)) => (note.into(), RED),
+            (None, None) => (hints(panel).iter().map(|h| h.0).collect::<Vec<_>>().join("  "), MID),
         };
         let x = right - words.len() as i32 * cw;
         if x > end + 2 * cw {
