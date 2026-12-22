@@ -114,8 +114,6 @@ pub struct View<'a> {
     pub hot: Option<Key>,
     pub now: u64,
     pub ruler: &'a Ruler<'a>,
-    /// Windows 10 does not draw a line around it, 11 does.
-    pub frame: bool,
     /// The cards are not there yet.
     pub loading: bool,
 }
@@ -333,11 +331,10 @@ impl<'a> View<'a> {
         }
         page.bars.iter().for_each(|at| self.bar(&mut out, *at));
         self.foot(&mut out, page);
-        if self.frame {
-            let (w, h, one) = (size.w, page.h, size.px(1));
-            let sides = [(0, 0, w, one), (0, h - one, w, one), (0, 0, one, h), (w - one, 0, one, h)];
-            out.extend(sides.map(|(x, y, w, h)| Item::Fill(Rect::new(x, y, w, h), theme.line)));
-        }
+        // Windows 11 draws the same line in the same place, but not without a graphics card
+        let (w, h, one) = (size.w, page.h, size.px(1));
+        let sides = [(0, 0, w, one), (0, h - one, w, one), (0, 0, one, h), (w - one, 0, one, h)];
+        out.extend(sides.map(|(x, y, w, h)| Item::Fill(Rect::new(x, y, w, h), theme.line)));
         out
     }
 
@@ -549,7 +546,7 @@ mod tests {
     }
 
     fn view<'a>(deck: &'a Deck, panel: &'a Panel, size: &'a Size, inside: &'a Inside) -> View<'a> {
-        View { deck, panel, size, theme: &DARK, inside, hot: None, now: 10 * MIN, ruler: &six, frame: true, loading: false }
+        View { deck, panel, size, theme: &DARK, inside, hot: None, now: 10 * MIN, ruler: &six, loading: false }
     }
 
     /// The whole thing the way the app does it.
@@ -787,6 +784,22 @@ mod tests {
             assert!(items.iter().any(|i| matches!(i, Item::Picture(at, _, _) if *at == Rect::new(42, row.top + 5, 82, 46))));
             assert_eq!(text(items, "1920 x 1084").0.left, 42 + 82 + 10);
         });
+    }
+
+    /// Windows draws one too, but not on 10, on servers, or without a graphics card.
+    #[test]
+    fn there_is_a_line_all_around() {
+        let t = Temp::new();
+        let d = deck(&t, 1, 2);
+        for dpi in DPI {
+            let s = Size::new(dpi);
+            shot(&d, &mut Panel::open(&d), &s, s.px(640), &Inside::Loading, |page, items| {
+                let at = |x, y| items.iter().rev().find_map(|i| if let Item::Fill(at, color) = i { at.has(x, y).then_some(*color) } else { None });
+                for (x, y) in [(0, 0), (s.w - 1, 0), (0, page.h - 1), (s.w - 1, page.h - 1), (0, page.h / 2), (s.w / 2, 0), (s.w - 1, 40), (s.w / 2, page.h - 1)] {
+                    assert_eq!(at(x, y), Some(DARK.line), "{dpi} {x} {y}");
+                }
+            });
+        }
     }
 
     #[test]

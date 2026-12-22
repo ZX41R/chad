@@ -50,8 +50,6 @@ pub struct App {
     caret: Caret,
     /// For the size the panel had last.
     fonts: Option<(Size, Fonts)>,
-    /// Whether Windows rounds the corners and draws the line around it.
-    round: bool,
     /// Whether Win+V is ours.
     win_v: bool,
     /// For as long as it is not.
@@ -143,10 +141,10 @@ impl Anchor {
 impl App {
     pub fn new(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<App> {
         let mut deck = Deck::new(dir, vault.clone())?;
-        let (hwnd, round) = window()?;
+        let hwnd = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
         deck.helper = Some(clips.helper());
-        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, round, win_v: false, shell: Shell::default(), loading: true, up: None, held: None };
+        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, win_v: false, shell: Shell::default(), loading: true, up: None, held: None };
         app.take_win_v();
         Ok(app)
     }
@@ -459,7 +457,6 @@ impl App {
             hot: up.hot,
             now: now(),
             ruler: &ruler,
-            frame: !self.round,
             loading: self.loading,
         };
         up.ink.draw(&view.draw(&up.page), fonts);
@@ -636,8 +633,7 @@ fn watch_mouse(hwnd: HWND, on: bool) {
     unsafe { RegisterRawInputDevices(&mouse, 1, size_of_val(&mouse) as u32) };
 }
 
-/// The panel's window, and whether Windows draws its corners round.
-fn window() -> io::Result<(HWND, bool)> {
+fn window() -> io::Result<HWND> {
     let name = wide(CLASS);
     unsafe {
         let class = WNDCLASSW {
@@ -656,12 +652,11 @@ fn window() -> io::Result<(HWND, bool)> {
         let set = |what: DWMWINDOWATTRIBUTE, value: i32| DwmSetWindowAttribute(hwnd, what as u32, &raw const value as _, 4) == 0;
         // no fading in, it should just be there
         set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
-        let round = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-        if !round {
+        if !set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND) {
             // the shadow comes with the corners on 11, on 10 it has to be asked for
             SetClassLongPtrW(hwnd, GCL_STYLE, CS_DROPSHADOW as isize);
         }
-        Ok((hwnd, round))
+        Ok(hwnd)
     }
 }
 
