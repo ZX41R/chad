@@ -54,7 +54,7 @@ impl Private {
     }
 
     /// The thread of the test before may still be busy with it for a moment.
-    fn open(window: HWND) {
+    pub fn open(window: HWND) {
         let free = (0..200).any(|_| unsafe { OpenClipboard(window) } != 0 || { std::thread::sleep(std::time::Duration::from_millis(5)); false });
         assert!(free, "the clipboard stays taken");
     }

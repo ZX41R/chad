@@ -21,6 +21,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM},
+    Graphics::Gdi::{CBM_INIT, CreateDIBitmap, DIB_RGB_COLORS, DeleteObject, GetDC, ReleaseDC},
     System::{DataExchange::*, Memory::*, SystemInformation::GetLocalTime},
     UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
 };
@@ -120,6 +121,25 @@ fn put(format: u32, data: &[u8]) -> bool {
         let taken = !SetClipboardData(format, handle).is_null();
         if !taken {
             GlobalFree(handle);
+        }
+        taken
+    }
+}
+
+/// The oldest shape there is, a bitmap handle. Takes a bitmap out of `dib::plain` and
+/// needs the clipboard to be open.
+fn hand_over(plain: &[u8]) -> bool {
+    let Some(bits) = plain.get(40..) else { return false };
+    unsafe {
+        let screen = GetDC(null_mut());
+        let bitmap = CreateDIBitmap(screen, plain.as_ptr() as _, CBM_INIT as u32, bits.as_ptr() as _, plain.as_ptr() as _, DIB_RGB_COLORS);
+        ReleaseDC(null_mut(), screen);
+        if bitmap.is_null() {
+            return false;
+        }
+        let taken = !SetClipboardData(BITMAP, bitmap as _).is_null();
+        if !taken {
+            DeleteObject(bitmap as _);
         }
         taken
     }
@@ -314,7 +334,9 @@ impl Board {
     fn shapes(&self, body: &Body) -> Vec<(u32, Format)> {
         let (png, long, short) = ((self.png, Format::Name("PNG".into())), (DIB_V5, Format::Number(DIB_V5)), (DIB, Format::Number(DIB)));
         match body.get(&png.1).is_some() || body.get(&long.1).is_some() {
-            true => vec![png, long, short],
+            // the two on white before the one with alpha: some programs take the first
+            // shape they know, and Windows would make the handle from the wrong one
+            true => vec![png, short, (BITMAP, Format::Number(BITMAP)), long],
             // a plain bitmap has nothing see-through in it, and Windows makes the long
             // kind from it by itself. A PNG of a big one would take most of a second.
             false => vec![short],
@@ -338,7 +360,7 @@ impl Board {
                 }
                 let Some((w, h, px)) = &owed.pixels else { return };
                 match format {
-                    DIB => Some(dib::plain(*w, *h, px)),
+                    DIB | BITMAP => Some(dib::plain(*w, *h, px)),
                     DIB_V5 => Some(dib::with_alpha(*w, *h, px)),
                     _ => to_png(*w, *h, px),
                 }
@@ -349,7 +371,11 @@ impl Board {
             (None, Some(stored)) => Cow::Borrowed(stored),
             (None, None) => return,
         };
-        if put(format, &data) {
+        let done = match format {
+            BITMAP => hand_over(&data),
+            _ => put(format, &data),
+        };
+        if done {
             owed.made.push(format);
             #[cfg(test)]
             self.made.set(self.made.get() + 1);
@@ -634,6 +660,57 @@ mod tests {
         assert!(p.paste(DIB_V5).unwrap().starts_with(&crate::dib::with_alpha(2, 1, &TWO)));
         assert!(p.paste(DIB).unwrap().starts_with(&crate::dib::plain(2, 1, &TWO)));
         assert!(p.paste(name("HTML Format")).unwrap().starts_with(b"<img src=x>"));
+    }
+
+    /// Red, green, blue of one pixel of the bitmap handle on the clipboard, which is how
+    /// programs asked before there was anything else.
+    fn handle_pixel(p: &Private, x: i32) -> Option<[u8; 3]> {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        unsafe {
+            Private::open(p.hwnd);
+            let bitmap = GetClipboardData(BITMAP);
+            let mut out = None;
+            if !bitmap.is_null() {
+                let dc = CreateCompatibleDC(null_mut());
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: 2, biHeight: -1, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+                let mut px = [0u8; 8];
+                if GetDIBits(dc, bitmap as _, 0, 1, px.as_mut_ptr() as _, &mut info, DIB_RGB_COLORS) == 1 {
+                    let at = x as usize * 4;
+                    out = Some([px[at + 2], px[at + 1], px[at]]);
+                }
+                DeleteDC(dc);
+            }
+            CloseClipboard();
+            out
+        }
+    }
+
+    #[test]
+    fn the_oldest_way_of_asking_gets_the_picture_on_white() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        board.write(picture(), false);
+        assert_eq!((handle_pixel(&p, 0), handle_pixel(&p, 1)), (Some([255, 0, 0]), Some([127, 255, 127])));
+    }
+
+    /// Some programs take the first shape they know. The ones that know no transparency
+    /// have to meet the picture on white before the one with alpha.
+    #[test]
+    fn the_shapes_come_in_an_order_that_suits_old_programs() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        board.write(picture(), false);
+        let mut offered = Vec::new();
+        unsafe {
+            Private::open(p.hwnd);
+            while let format @ 1.. = EnumClipboardFormats(offered.last().copied().unwrap_or(0)) {
+                offered.push(format);
+            }
+            CloseClipboard();
+        }
+        let place = |format: u32| offered.iter().position(|f| *f == format).unwrap();
+        assert!(place(name("PNG")) < place(DIB) && place(DIB) < place(BITMAP) && place(BITMAP) < place(DIB_V5), "{offered:?}");
     }
 
     /// A bitmap that can carry transparency goes out as a PNG too, and on white for the
