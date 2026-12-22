@@ -68,7 +68,7 @@ pub struct Panel {
     pub look_top: usize,
     pub armed: Option<Armed>,
     /// Something to tell, shown where the hints are.
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
     /// First row shown of the pins and of the rest.
     pub top: (usize, usize),
     /// Rows that fit, for page up and page down.
@@ -237,7 +237,8 @@ impl Panel {
         if place == self.sel {
             return Act::Nothing;
         }
-        (self.sel, self.look_top) = (place, 0);
+        // the question was about the other card
+        (self.sel, self.look_top, self.armed) = (place, 0, None);
         Act::Draw
     }
 
@@ -401,6 +402,20 @@ mod tests {
         assert_eq!(p.key(Key::Char('2', '@'), &d), PASTE(Spot::Recent(1)));
         assert_eq!(p.key(Key::Char('\u{e0}', '0'), &d), Act::Draw);
         assert_eq!(p.search.as_deref(), Some("\u{e0}"));
+    }
+
+    /// The second del has to mean the pin the question was about.
+    #[test]
+    fn moving_to_another_card_takes_the_question_back() {
+        let t = Temp::new();
+        let d = deck(&t, &["p1", "p2"], &[]);
+        let mut p = Panel::open(&d);
+        assert_eq!((p.key(Key::Delete, &d), p.armed), (Act::Draw, Some(Armed::RemovePin)));
+        assert!(p.select(Spot::Pin(1)));
+        assert_eq!((p.key(Key::Delete, &d), p.armed), (Act::Draw, Some(Armed::RemovePin)));
+        p.wheel(-1);
+        assert_eq!(p.key(Key::Delete, &d), Act::Draw);
+        assert_eq!(p.key(Key::Delete, &d), Act::Remove(Spot::Pin(0)));
     }
 
     #[test]

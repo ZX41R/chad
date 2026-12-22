@@ -1,0 +1,193 @@
+//! The thread that touches the clipboard. Reading it can mean waiting for whatever
+//! program put something there, and this is the only thread that ever waits.
+
+use super::{
+    board::{Board, picture_of, text_of},
+    clock, keys, program, wide,
+};
+use crate::{
+    deck::{Card, Vault, read_body, write},
+    dither::{dither, fit},
+    text::wrap,
+    view::Inside,
+};
+use std::{
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW},
+    UI::WindowsAndMessaging::*,
+};
+
+pub enum Job {
+    /// Load a card for the look view. The room for it in letters and in pixels.
+    Look { at: u64, path: PathBuf, letters: (i32, i32), pixels: (u32, u32) },
+    /// Put a card on the clipboard and press ctrl+v in `target`, unless that is null.
+    Paste { path: PathBuf, plain: bool, target: usize, asked: Instant },
+}
+
+pub enum News {
+    Card(Card),
+    Inside(u64, Inside),
+    /// A paste did not work, and why.
+    Failed(String),
+}
+
+pub struct Clips {
+    hwnd: usize,
+    jobs: Sender<Job>,
+    pub news: Receiver<News>,
+    since: Arc<Mutex<Option<Instant>>>,
+}
+
+const JOB: u32 = WM_APP;
+const QUIT: u32 = WM_APP + 1;
+const SETTLED: usize = 1;
+
+/// Programs often write the clipboard several times in a row.
+const SETTLE: u32 = 40;
+/// After this long, whoever wanted to paste has moved on and ctrl+v would land anywhere.
+const LATE: Duration = Duration::from_secs(1);
+/// Lines to scroll through in the look view.
+const LINES: usize = 5000;
+
+impl Clips {
+    /// Posts `message` to `ui` when there is news.
+    pub fn start(ui: HWND, message: u32, dir: &Path, vault: Arc<dyn Vault>) -> Clips {
+        let ((jobs, asked), (tell, news), (ready, started)) = (channel(), channel(), channel());
+        let since = Arc::new(Mutex::new(None));
+        let (ui, dir, busy) = (ui as usize, dir.to_path_buf(), since.clone());
+        #[cfg(test)]
+        let desktop = super::private::desktop();
+        thread::spawn(move || {
+            #[cfg(test)]
+            super::private::enter(desktop);
+            let hwnd = unsafe {
+                CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null())
+            };
+            let _ = ready.send(hwnd as usize);
+            Worker { hwnd, board: Board::new(hwnd), ui, message, dir, vault, tell, since: busy }.run(&asked);
+        });
+        Clips { hwnd: started.recv().unwrap_or(0), jobs, news, since }
+    }
+
+    pub fn ask(&self, job: Job) {
+        let _ = self.jobs.send(job);
+        unsafe { PostMessageW(self.hwnd as HWND, JOB, 0, 0) };
+    }
+
+    /// The program everybody is waiting for, if there is one.
+    pub fn stuck_on(&self) -> Option<String> {
+        let since = (*self.since.lock().ok()?)?;
+        (since.elapsed() > Duration::from_millis(400)).then(|| named(unsafe { GetClipboardOwner() }))
+    }
+}
+
+impl Drop for Clips {
+    fn drop(&mut self) {
+        unsafe { PostMessageW(self.hwnd as HWND, QUIT, 0, 0) };
+    }
+}
+
+fn named(hwnd: HWND) -> String {
+    let name = if hwnd.is_null() { String::new() } else { program(hwnd) };
+    if name.is_empty() { "another program".into() } else { name }
+}
+
+struct Worker {
+    hwnd: HWND,
+    board: Board,
+    ui: usize,
+    message: u32,
+    dir: PathBuf,
+    vault: Arc<dyn Vault>,
+    tell: Sender<News>,
+    /// When it started to wait for the clipboard.
+    since: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Worker {
+    fn run(self, jobs: &Receiver<Job>) {
+        unsafe {
+            AddClipboardFormatListener(self.hwnd);
+            // something may be on it already
+            SetTimer(self.hwnd, SETTLED, SETTLE, None);
+            let mut msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                match msg.message {
+                    WM_CLIPBOARDUPDATE => _ = SetTimer(self.hwnd, SETTLED, SETTLE, None),
+                    WM_TIMER => {
+                        KillTimer(self.hwnd, SETTLED);
+                        self.copied();
+                    }
+                    JOB => jobs.try_iter().for_each(|job| self.work(job)),
+                    QUIT => break,
+                    _ => _ = DispatchMessageW(&msg),
+                }
+            }
+        }
+    }
+
+    fn say(&self, news: News) {
+        let _ = self.tell.send(news);
+        unsafe { PostMessageW(self.ui as HWND, self.message, 0, 0) };
+    }
+
+    fn waiting(&self, since: Option<Instant>) {
+        if let Ok(mut s) = self.since.lock() {
+            *s = since;
+        }
+    }
+
+    fn copied(&self) {
+        self.waiting(Some(Instant::now()));
+        let clip = self.board.read();
+        self.waiting(None);
+        let card = clip.and_then(|(head, body)| write(&self.dir, &*self.vault, head, &body, clock()).ok());
+        if let Some(card) = card {
+            self.say(News::Card(card));
+        }
+    }
+
+    fn work(&self, job: Job) {
+        match job {
+            Job::Look { at, path, letters, pixels } => self.say(News::Inside(at, self.look(&path, letters, pixels))),
+            Job::Paste { path, plain, target, asked } => {
+                let Some(body) = read_body(&path, &*self.vault) else {
+                    return self.say(News::Failed("that card cannot be read".into()));
+                };
+                if asked.elapsed() > LATE {
+                    return;
+                }
+                if !self.board.write(&body, plain) {
+                    let who = named(unsafe { GetOpenClipboardWindow() });
+                    return self.say(News::Failed(format!("{who} is holding the clipboard")));
+                }
+                if target != 0 && unsafe { GetForegroundWindow() } as usize == target {
+                    keys::paste_into(target as HWND);
+                }
+            }
+        }
+    }
+
+    fn look(&self, path: &Path, letters: (i32, i32), pixels: (u32, u32)) -> Inside {
+        let Some(body) = read_body(path, &*self.vault) else {
+            return Inside::Lines(vec!["this card cannot be read".into()]);
+        };
+        if let Some(text) = text_of(&body) {
+            return Inside::Lines(wrap(&text, letters.0, LINES));
+        }
+        match picture_of(&body) {
+            Some(p) => Inside::Picture(dither((p.w, p.h), |x, y| p.gray(x, y), fit((p.w, p.h), pixels))),
+            None => Inside::Lines(vec!["no preview for this kind of picture".into()]),
+        }
+    }
+}

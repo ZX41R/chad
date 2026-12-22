@@ -454,10 +454,10 @@ impl Pen<'_> {
         let end = if typed.is_empty() { end } else { self.line(end, y, right - cw, typed, [BONE, DIM, BLACK]) };
         self.c.fill(end, y, cw, self.size.ch, BONE);
 
-        let (words, color) = match (panel.armed, panel.note) {
+        let (words, color) = match (panel.armed, &panel.note) {
             (Some(Armed::RemovePin), _) => ("del again removes this pin".into(), RED),
             (Some(Armed::Clear), _) => (format!("shift+del again clears {} cards", deck.recent.len()), RED),
-            (None, Some(note)) => (note.into(), RED),
+            (None, Some(note)) => (note.clone(), RED),
             (None, None) => (hints(panel).iter().map(|h| h.0).collect::<Vec<_>>().join("  "), MID),
         };
         let x = right - words.len() as i32 * cw;

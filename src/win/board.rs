@@ -1,17 +1,17 @@
 //! Reads the clipboard and puts things back on it.
 
-use super::wide;
+use super::{program, wide};
 use crate::{
     clip::{Body, Format, Head},
     dib::Dib,
     dither::{dither, fit},
     view::THUMB,
 };
-use std::{path::Path, thread::sleep, time::Duration};
+use std::{thread::sleep, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GlobalFree, HWND},
-    System::{DataExchange::*, Memory::*, Threading::*},
-    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    Foundation::{GlobalFree, HWND},
+    System::{DataExchange::*, Memory::*},
+    UI::WindowsAndMessaging::GetForegroundWindow,
 };
 
 const BITMAP: u32 = 2;
@@ -202,6 +202,16 @@ impl Board {
     }
 }
 
+/// The text of a clip, or its paths one below the other. Stops after a few million letters.
+pub fn text_of(body: &Body) -> Option<String> {
+    let text = body.get(&Format::Number(TEXT)).map(|t| utf16(&t[..t.len().min(8 << 20)]));
+    text.or_else(|| Some(paths(body.get(&Format::Number(FILES))?)?.join("\n")))
+}
+
+pub fn picture_of(body: &Body) -> Option<Dib<'_>> {
+    Dib::parse([DIB, DIB_V5].iter().find_map(|f| body.get(&Format::Number(*f)))?)
+}
+
 fn utf16(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes.chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).take_while(|u| *u != 0).collect();
     String::from_utf16_lossy(&units)
@@ -225,103 +235,11 @@ fn paths(bytes: &[u8]) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The name of the program a window belongs to, lower case and without the .exe.
-fn program(hwnd: HWND) -> String {
-    let mut path = [0; 1024];
-    let (mut len, mut id) = (path.len() as u32, 0);
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut id);
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        if handle.is_null() || QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0 {
-            len = 0;
-        }
-        if !handle.is_null() {
-            CloseHandle(handle);
-        }
-    }
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    Path::new(&path).file_stem().map_or(String::new(), |s| s.to_string_lossy().to_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{clip::{Format, Kind}, dib::tests::dib, win::wide};
-    use std::{ptr::{null, null_mut}, sync::{Mutex, MutexGuard, OnceLock}};
-    use windows_sys::Win32::{
-        System::{LibraryLoader::GetModuleHandleW, StationsAndDesktops::*},
-        UI::WindowsAndMessaging::*,
-    };
-
-    /// A window station of our own has a clipboard of its own. Whatever the person at
-    /// this machine has copied stays out of it.
-    struct Private {
-        hwnd: HWND,
-        other: HWND,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl Private {
-        fn new() -> Private {
-            static LOCK: Mutex<()> = Mutex::new(());
-            static DESKTOP: OnceLock<usize> = OnceLock::new();
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe {
-                let desktop = *DESKTOP.get_or_init(|| {
-                    let station = CreateWindowStationW(null(), 0, 0x37f, null());
-                    assert!(!station.is_null() && SetProcessWindowStation(station) != 0);
-                    CreateDesktopW(wide("test").as_ptr(), null(), null(), 0, 0x1ff, null()) as usize
-                });
-                assert!(desktop != 0 && SetThreadDesktop(desktop as _) != 0);
-                let window = || CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
-                let p = Private { hwnd: window(), other: window(), _lock: lock };
-                assert!(!p.hwnd.is_null() && !p.other.is_null());
-                p
-            }
-        }
-
-        /// Copies like some other program would.
-        fn copy(&self, formats: &[(u32, &[u8])]) {
-            unsafe {
-                assert!(OpenClipboard(self.other) != 0);
-                EmptyClipboard();
-                for (format, data) in formats {
-                    let h = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), GlobalLock(h) as *mut u8, data.len());
-                    GlobalUnlock(h);
-                    if SetClipboardData(*format, h).is_null() {
-                        GlobalFree(h);
-                        panic!("format {format}");
-                    }
-                }
-                CloseClipboard();
-            }
-        }
-
-        fn paste(&self, format: u32) -> Option<Vec<u8>> {
-            unsafe {
-                assert!(OpenClipboard(self.other) != 0);
-                let h = GetClipboardData(format);
-                let out = (!h.is_null()).then(|| std::slice::from_raw_parts(GlobalLock(h) as *const u8, GlobalSize(h)).to_vec());
-                GlobalUnlock(h);
-                CloseClipboard();
-                out
-            }
-        }
-
-        fn read(&self) -> Option<(Head, Body)> {
-            Board::new(self.hwnd).read()
-        }
-    }
-
-    impl Drop for Private {
-        fn drop(&mut self) {
-            unsafe {
-                DestroyWindow(self.hwnd);
-                DestroyWindow(self.other);
-            }
-        }
-    }
+    use crate::win::private::Private;
 
     const TEXT: u32 = 13;
 

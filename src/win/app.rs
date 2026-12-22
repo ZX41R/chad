@@ -1,0 +1,723 @@
+//! The panel on the screen, and everything that happens to it.
+//!
+//! It never takes the focus. What was typed into before stays in front, which is also
+//! where the paste goes.
+
+use super::{
+    caret::Caret,
+    clips::{Clips, Job, News},
+    clock, clock_after,
+    ink::Ink,
+    keys::{self, Grab, WIN_V, down, win_down},
+    now, wide,
+};
+use crate::{
+    canvas::Canvas,
+    deck::{Deck, Spot, Vault},
+    panel::{Act, Key, Panel},
+    place::{Rect, place},
+    view::{self, Hit, Inside, Page, Size},
+};
+use std::{
+    io,
+    path::Path,
+    ptr::{null, null_mut},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+    System::{LibraryLoader::GetModuleHandleW, Threading::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
+};
+
+/// Window class, also how a second chad finds the first.
+pub const CLASS: &str = "chad";
+pub const SHOW: u32 = WM_APP + 1;
+pub const QUIT: u32 = WM_APP + 2;
+const NEWS: u32 = WM_APP + 3;
+const RETRY: u32 = WM_APP + 4;
+const TICK: usize = 1;
+
+pub struct App {
+    hwnd: HWND,
+    deck: Deck,
+    clips: Clips,
+    caret: Caret,
+    /// Whether Win+V is ours.
+    win_v: bool,
+    /// While the panel is up.
+    up: Option<Up>,
+    /// The key that closed it, until it is let go.
+    held: Option<(Grab, u16, Instant)>,
+}
+
+struct Up {
+    /// Where the paste goes.
+    target: HWND,
+    /// It runs as admin and would never get the keys.
+    admin: bool,
+    layout: HKL,
+    grab: Grab,
+    size: Size,
+    panel: Panel,
+    page: Page,
+    canvas: Canvas,
+    ink: Ink,
+    inside: Inside,
+    /// Which card that is the inside of.
+    inside_of: u64,
+    mouse: (i32, i32),
+    pressed: Option<Hit>,
+    wheel: i32,
+    /// Win is still down since Win+V, and V was tapped again.
+    riding: bool,
+    walked: bool,
+    v_down: bool,
+}
+
+impl App {
+    pub fn new(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<App> {
+        let deck = Deck::open(dir, vault.clone())?;
+        deck.pins.iter().chain(&deck.recent).for_each(|card| clock_after(card.at));
+        let hwnd = window()?;
+        let clips = Clips::start(hwnd, NEWS, dir, vault);
+        Ok(App { hwnd, deck, clips, caret: Caret::new(), win_v: keys::take_win_v(hwnd), up: None, held: None })
+    }
+
+    /// True when the message was for the panel and is done with.
+    pub fn handle(&mut self, msg: &MSG) -> bool {
+        let (w, l) = (msg.wParam, msg.lParam);
+        let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+        match msg.message {
+            _ if msg.hwnd != self.hwnd => return false,
+            WM_HOTKEY => self.hotkey(w as i32, l as u32 & 0xffff, (l >> 16) as u16),
+            WM_TIMER => self.tick(),
+            WM_PAINT => self.paint(),
+            WM_MOUSEMOVE => self.hover(x, y, (msg.pt.x, msg.pt.y)),
+            WM_LBUTTONDOWN => self.button(x, y, true),
+            WM_LBUTTONUP => self.button(x, y, false),
+            WM_MOUSEWHEEL => self.wheel((w >> 16) as i16 as i32),
+            // windows wants to see this one too
+            WM_INPUT => {
+                self.clicked(l);
+                return false;
+            }
+            NEWS => self.news(),
+            SHOW => self.show(),
+            RETRY => self.win_v |= keys::take_win_v(self.hwnd),
+            QUIT => unsafe { PostQuitMessage(0) },
+            _ => return false,
+        }
+        true
+    }
+
+    fn hotkey(&mut self, id: i32, mods: u32, vk: u16) {
+        if id == WIN_V {
+            return match &self.up {
+                None => self.show(),
+                Some(up) if up.riding => self.key(Key::Walk, None),
+                Some(_) => self.close(Some(vk)),
+            };
+        }
+        let Some(up) = &self.up else { return };
+        // V may still be on its way up from Win+V
+        if vk == VK_V && up.v_down {
+            return;
+        }
+        if let Some(key) = keys::read(mods, vk, up.layout) {
+            self.key(key, Some(vk));
+        }
+    }
+
+    fn key(&mut self, key: Key, vk: Option<u16>) {
+        let Some(up) = &mut self.up else { return };
+        up.walked |= key == Key::Walk;
+        let noted = !up.admin && up.panel.note.take().is_some();
+        match up.panel.key(key, &self.deck) {
+            Act::Nothing if noted => self.draw(),
+            act => self.act(act, vk),
+        }
+    }
+
+    fn act(&mut self, act: Act, vk: Option<u16>) {
+        let Some(up) = &mut self.up else { return };
+        let mut keep = up.panel.selected().and_then(|spot| self.deck.get(spot)).map(|card| card.at);
+        let done = match act {
+            Act::Nothing => return,
+            Act::Draw => return self.draw(),
+            Act::Close => return self.close(vk),
+            Act::Paste { spot, plain } => return self.paste(spot, plain, vk),
+            Act::Pin(Spot::Recent(i)) => self.deck.pin(i),
+            Act::Pin(Spot::Pin(i)) => self.deck.unpin(i, clock()).inspect(|_| keep = self.deck.recent.first().map(|c| c.at)),
+            Act::Swap(a, b) => self.deck.swap(a, b),
+            Act::Remove(spot) => {
+                keep = None;
+                self.deck.remove(spot)
+            }
+            Act::Clear => {
+                keep = None;
+                self.deck.clear()
+            }
+        };
+        if let Err(e) = done {
+            up.panel.note = Some(format!("the disk said no, error {}", e.raw_os_error().unwrap_or(0)));
+        }
+        up.panel.refresh(&self.deck, keep);
+        self.draw();
+    }
+
+    pub fn show(&mut self) {
+        self.close(None);
+        self.held = None;
+        let target = unsafe { GetForegroundWindow() };
+        let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut())) };
+        // before anything slow, or the next key goes to the wrong place
+        let grab = Grab::new(self.hwnd, layout);
+
+        let (window, mut screen) = around(target);
+        let caret = if target.is_null() { None } else { self.caret.find(target, window, screen.dpi) };
+        if let Some(c) = caret {
+            screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
+        }
+        let (size, work) = (Size::new(screen.dpi), screen.work);
+        let (gap, tall) = (size.ch / 2, work.bottom - work.top);
+        let beside = |c: Rect| (work.bottom - c.bottom).max(c.top - work.top) - 2 * gap;
+        let h = view::height(&self.deck, &size, caret.map_or(tall * 4 / 5, beside).max(tall / 2));
+        let w = size.w;
+        let (x, y) = place(caret, window, work, (w, h), gap);
+
+        let Some(ink) = Ink::new(w, h, &size) else { return };
+        let mut panel = Panel::open(&self.deck);
+        let admin = !target.is_null() && out_of_reach(target);
+        panel.note = match self.clips.stuck_on() {
+            Some(who) => Some(format!("{who} is blocking the clipboard")),
+            None if admin => Some("admin window, press ctrl+v there yourself".into()),
+            None => None,
+        };
+        let mut mouse = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut mouse) };
+        let page = view::page(&mut panel, &self.deck, &size, h);
+        self.up = Some(Up {
+            target,
+            admin,
+            layout,
+            grab,
+            canvas: Canvas::new(w, h),
+            size,
+            panel,
+            page,
+            ink,
+            inside: Inside::Loading,
+            inside_of: 0,
+            mouse: (mouse.x, mouse.y),
+            pressed: None,
+            wheel: 0,
+            riding: win_down(),
+            walked: false,
+            v_down: down(VK_V),
+        });
+        unsafe {
+            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+            SetTimer(self.hwnd, TICK, 15, None);
+        }
+        watch_mouse(self.hwnd, true);
+        self.draw();
+    }
+
+    fn close(&mut self, vk: Option<u16>) {
+        let Some(up) = self.up.take() else { return };
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        watch_mouse(self.hwnd, false);
+        let mut grab = up.grab;
+        self.held = vk.map(|vk| {
+            grab.keep_only(vk);
+            (grab, vk, Instant::now())
+        });
+    }
+
+    fn paste(&mut self, mut spot: Spot, plain: bool, vk: Option<u16>) {
+        let Some(up) = &self.up else { return };
+        let target = if up.admin { 0 } else { up.target as usize };
+        if let Spot::Recent(i) = spot
+            && self.deck.touch(i, clock()).is_ok()
+        {
+            spot = Spot::Recent(0);
+        }
+        self.close(vk);
+        if let Some(path) = self.deck.path(spot) {
+            self.clips.ask(Job::Paste { path, plain, target, asked: Instant::now() });
+        }
+    }
+
+    fn news(&mut self) {
+        while let Ok(news) = self.clips.news.try_recv() {
+            match news {
+                News::Card(card) => {
+                    let keep = self.up.as_ref().and_then(|up| self.deck.get(up.panel.selected()?)).map(|c| c.at);
+                    self.deck.insert(card);
+                    if let Some(up) = &mut self.up {
+                        up.panel.refresh(&self.deck, keep);
+                    }
+                }
+                News::Inside(at, inside) => match &mut self.up {
+                    Some(up) if up.inside_of == at => up.inside = inside,
+                    _ => {}
+                },
+                News::Failed(why) => {
+                    if self.up.is_none() {
+                        self.show();
+                    }
+                    if let Some(up) = &mut self.up {
+                        up.panel.note = Some(why);
+                    }
+                }
+            }
+        }
+        self.draw();
+    }
+
+    /// Runs while the panel is up, and until the last key is let go.
+    fn tick(&mut self) {
+        self.held = self.held.take().filter(|(_, vk, since)| down(*vk) && since.elapsed() < Duration::from_secs(2));
+        let Some(up) = &mut self.up else {
+            if self.held.is_none() {
+                unsafe { KillTimer(self.hwnd, TICK) };
+            }
+            return;
+        };
+        up.v_down &= down(VK_V);
+        if unsafe { GetForegroundWindow() } != up.target {
+            return self.close(None);
+        }
+        if up.riding && !win_down() {
+            up.riding = false;
+            // Win was held to walk down the list, letting go picks
+            if let (true, Some(spot)) = (up.walked, up.panel.selected()) {
+                self.paste(spot, false, None);
+            }
+        }
+    }
+
+    fn draw(&mut self) {
+        let Some(up) = &mut self.up else { return };
+        let h = up.canvas.h;
+        if let (true, Some(spot)) = (up.panel.look, up.panel.selected())
+            && let (Some(card), Some(path)) = (self.deck.get(spot), self.deck.path(spot))
+            && up.inside_of != card.at
+        {
+            (up.inside, up.inside_of) = (Inside::Loading, card.at);
+            let letters = up.size.inside(h);
+            let pixels = ((letters.0 * up.size.cw) as u32, (letters.1 * up.size.ch) as u32);
+            self.clips.ask(Job::Look { at: card.at, path, letters, pixels });
+        }
+        up.page = view::page(&mut up.panel, &self.deck, &up.size, h);
+        view::clamp_look(&mut up.panel, &up.inside);
+        let foreign = view::draw(&mut up.canvas, &up.page, &up.panel, &self.deck, &up.size, now(), &up.inside);
+        up.ink.draw(&up.canvas, &foreign);
+        unsafe {
+            let dc = GetDC(self.hwnd);
+            up.ink.show(dc);
+            ReleaseDC(self.hwnd, dc);
+        }
+    }
+
+    fn paint(&self) {
+        unsafe {
+            let mut paint = std::mem::zeroed();
+            let dc = BeginPaint(self.hwnd, &mut paint);
+            if let Some(up) = &self.up {
+                up.ink.show(dc);
+            }
+            EndPaint(self.hwnd, &paint);
+        }
+    }
+
+    fn hover(&mut self, x: i32, y: i32, mouse: (i32, i32)) {
+        let Some(up) = &mut self.up else { return };
+        // also comes when the panel appears under a mouse nobody touched
+        if std::mem::replace(&mut up.mouse, mouse) == mouse {
+            return;
+        }
+        if let Some(Hit::Card(spot)) = view::hit(&up.page, &up.panel, &up.size, x, y)
+            && up.panel.select(spot)
+        {
+            self.draw();
+        }
+    }
+
+    fn button(&mut self, x: i32, y: i32, pressed: bool) {
+        let Some(up) = &mut self.up else { return };
+        let hit = view::hit(&up.page, &up.panel, &up.size, x, y);
+        if pressed {
+            up.pressed = hit;
+        } else if hit.is_some() && up.pressed.take() == hit {
+            match hit {
+                Some(Hit::Card(spot)) => self.paste(spot, down(VK_SHIFT), None),
+                Some(Hit::Key(key)) => self.key(key, None),
+                None => {}
+            }
+        }
+    }
+
+    fn wheel(&mut self, delta: i32) {
+        let Some(up) = &mut self.up else { return };
+        up.wheel -= delta;
+        let notches = up.wheel / WHEEL_DELTA as i32;
+        up.wheel %= WHEEL_DELTA as i32;
+        let act = up.panel.wheel(notches);
+        self.act(act, None);
+    }
+
+    /// A mouse button went down somewhere.
+    fn clicked(&mut self, handle: LPARAM) {
+        unsafe {
+            let mut raw: RAWINPUT = std::mem::zeroed();
+            let mut size = size_of_val(&raw) as u32;
+            GetRawInputData(handle as HRAWINPUT, RID_INPUT, &raw mut raw as _, &mut size, size_of::<RAWINPUTHEADER>() as u32);
+            let buttons = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN;
+            if raw.header.dwType == RIM_TYPEMOUSE && raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32 & buttons != 0 {
+                let mut at = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut at);
+                if WindowFromPoint(at) != self.hwnd {
+                    self.close(None);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.close(None);
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+struct Screen {
+    /// Without the taskbar.
+    work: Rect,
+    dpi: u32,
+}
+
+impl Screen {
+    fn at(monitor: HMONITOR) -> Screen {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { std::mem::zeroed() } };
+        let (mut dpi, mut same) = (96, 0);
+        unsafe {
+            GetMonitorInfoW(monitor, &mut info);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+        }
+        Screen { work: rect(info.rcWork), dpi }
+    }
+}
+
+fn rect(r: RECT) -> Rect {
+    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+/// Where a window is. The screen with the mouse if there is no window to speak of.
+fn around(target: HWND) -> (Rect, Screen) {
+    unsafe {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if target.is_null() || target == GetShellWindow() || IsIconic(target) != 0 || GetWindowRect(target, &mut r) == 0 {
+            let mut mouse = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut mouse);
+            let screen = Screen::at(MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST));
+            return (screen.work, screen);
+        }
+        (rect(r), Screen::at(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)))
+    }
+}
+
+/// Windows does not let a normal program type into one that runs as admin.
+fn out_of_reach(target: HWND) -> bool {
+    unsafe {
+        let mut id = 0;
+        GetWindowThreadProcessId(target, &mut id);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        let theirs = if process.is_null() { None } else { is_admin(process) };
+        if !process.is_null() {
+            CloseHandle(process);
+        }
+        theirs.unwrap_or(true) && !is_admin(GetCurrentProcess()).unwrap_or(false)
+    }
+}
+
+/// Nothing when it is not even allowed to ask.
+unsafe fn is_admin(process: HANDLE) -> Option<bool> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let (mut out, mut len) = (TOKEN_ELEVATION { TokenIsElevated: 0 }, 0);
+        let ok = GetTokenInformation(token, TokenElevation, &raw mut out as _, size_of_val(&out) as u32, &mut len) != 0;
+        CloseHandle(token);
+        ok.then_some(out.TokenIsElevated != 0)
+    }
+}
+
+/// Mouse buttons anywhere on the screen, only while the panel is up, to close it on a
+/// click next to it.
+fn watch_mouse(hwnd: HWND, on: bool) {
+    let (flags, target) = if on { (RIDEV_INPUTSINK, hwnd) } else { (RIDEV_REMOVE, null_mut()) };
+    let mouse = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: flags, hwndTarget: target };
+    unsafe { RegisterRawInputDevices(&mouse, 1, size_of_val(&mouse) as u32) };
+}
+
+fn window() -> io::Result<HWND> {
+    let name = wide(CLASS);
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(behave),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&class);
+        let style = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let hwnd = CreateWindowExW(style, name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), class.hInstance, null());
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // no round corners, no fading in
+        for (what, value) in [(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND), (DWMWA_TRANSITIONS_FORCEDISABLED, 1)] {
+            DwmSetWindowAttribute(hwnd, what as u32, &raw const value as _, 4);
+        }
+        Ok(hwnd)
+    }
+}
+
+/// Only for messages that do not go through the queue. The rest ends up in `App::handle`.
+unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    static TASKBAR: OnceLock<u32> = OnceLock::new();
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => 1,
+        _ => unsafe {
+            // a new Explorer, so Win+V may be free now
+            if msg == *TASKBAR.get_or_init(|| RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())) {
+                PostMessageW(hwnd, RETRY, 0, 0);
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        deck::{Spot, tests::{Temp, Toy}},
+        win::{keys::WIN_V, private::Private},
+    };
+    use std::{fs, thread::sleep};
+
+    /// The whole app on a desktop nobody sees, with a clipboard of its own.
+    struct Bench {
+        app: App,
+        temp: Temp,
+        board: Private,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            let (board, temp) = (Private::new(), Temp::new());
+            Bench { app: App::new(&temp.0, Arc::new(Toy)).unwrap(), temp, board }
+        }
+
+        fn with(texts: &[&str]) -> Bench {
+            let mut b = Bench::new();
+            for (i, text) in texts.iter().enumerate() {
+                b.copy(text);
+                b.until(|app| app.deck.recent.len() == i + 1);
+            }
+            b
+        }
+
+        fn copy(&self, text: &str) {
+            self.board.copy(&[(13, &units(text))]);
+        }
+
+        fn copied(&self) -> String {
+            let units: Vec<u16> = self.board.paste(13).unwrap_or_default().chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).collect();
+            String::from_utf16_lossy(&units).trim_end_matches('\0').into()
+        }
+
+        fn turn(&mut self) {
+            unsafe {
+                let mut msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if !self.app.handle(&msg) {
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+            sleep(Duration::from_millis(2));
+        }
+
+        fn until(&mut self, done: impl Fn(&App) -> bool) {
+            let started = Instant::now();
+            while !done(&self.app) {
+                assert!(started.elapsed() < Duration::from_secs(3), "waited for nothing");
+                self.turn();
+            }
+        }
+
+        fn wait(&mut self, ms: u64) {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(ms) {
+                self.turn();
+            }
+        }
+
+        fn press(&mut self, id: i32, mods: u32, vk: u16) {
+            let msg = MSG { hwnd: self.app.hwnd, message: WM_HOTKEY, wParam: id as usize, lParam: (mods | (vk as u32) << 16) as isize, ..unsafe { std::mem::zeroed() } };
+            assert!(self.app.handle(&msg));
+        }
+
+        fn key(&mut self, vk: u16) {
+            self.press(100, 0, vk);
+        }
+
+        fn win_v(&mut self) {
+            self.press(WIN_V, MOD_WIN, VK_V);
+        }
+
+        fn visible(&self) -> bool {
+            // IsWindowVisible also asks the desktop, and this one never is
+            unsafe { GetWindowLongW(self.app.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
+        }
+
+        fn lines(&self) -> Vec<&str> {
+            self.app.deck.recent.iter().map(|c| c.head.line.as_str()).collect()
+        }
+
+        fn selected(&self) -> Option<Spot> {
+            self.app.up.as_ref()?.panel.selected()
+        }
+    }
+
+    fn units(text: &str) -> Vec<u8> {
+        text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn win_v_opens_the_panel_and_again_closes_it() {
+        let mut b = Bench::new();
+        assert!(!b.visible());
+        b.win_v();
+        assert!(b.visible());
+        b.win_v();
+        assert!(!b.visible());
+        b.win_v();
+        b.key(VK_ESCAPE);
+        assert!(!b.visible() && b.app.up.is_none());
+    }
+
+    #[test]
+    fn what_gets_copied_shows_up_on_top() {
+        let b = Bench::with(&["one", "two"]);
+        assert_eq!(b.lines(), ["two", "one"]);
+    }
+
+    #[test]
+    fn a_new_clip_does_not_move_the_selection_away() {
+        let mut b = Bench::with(&["one", "two"]);
+        b.win_v();
+        b.key(VK_DOWN);
+        assert_eq!(b.selected(), Some(Spot::Recent(1)));
+        b.copy("three");
+        b.until(|app| app.deck.recent.len() == 3);
+        assert_eq!(b.selected(), Some(Spot::Recent(2)));
+    }
+
+    #[test]
+    fn picking_a_card_copies_it_and_puts_it_on_top() {
+        let mut b = Bench::with(&["one", "two", "three"]);
+        b.win_v();
+        b.key(VK_3);
+        assert!(!b.visible());
+        assert_eq!(b.lines(), ["one", "three", "two"]);
+        b.wait(150);
+        assert_eq!(b.copied(), "one");
+        assert_eq!(b.lines(), ["one", "three", "two"], "our own copy came back as a new card");
+    }
+
+    #[test]
+    fn tab_pins_and_the_function_key_copies_it() {
+        let mut b = Bench::with(&["keep", "other"]);
+        b.win_v();
+        b.key(VK_DOWN);
+        b.key(VK_TAB);
+        assert_eq!((b.app.deck.pins.len(), b.lines(), b.selected()), (1, vec!["other"], Some(Spot::Pin(0))));
+        b.key(VK_F1);
+        b.wait(150);
+        assert_eq!((b.copied().as_str(), b.app.deck.pins.len()), ("keep", 1));
+    }
+
+    #[test]
+    fn unpinning_keeps_it_selected() {
+        let mut b = Bench::with(&["keep", "other"]);
+        b.win_v();
+        b.key(VK_TAB);
+        b.key(VK_TAB);
+        assert_eq!((b.app.deck.pins.len(), b.lines(), b.selected()), (0, vec!["other", "keep"], Some(Spot::Recent(0))));
+    }
+
+    #[test]
+    fn right_shows_the_whole_thing() {
+        let mut b = Bench::with(&["first line\nsecond line"]);
+        b.win_v();
+        b.key(VK_RIGHT);
+        b.until(|app| matches!(app.up.as_ref().unwrap().inside, Inside::Lines(_)));
+        let Inside::Lines(lines) = &b.app.up.as_ref().unwrap().inside else { panic!() };
+        assert_eq!(lines, &["first line", "second line"]);
+    }
+
+    #[test]
+    fn a_card_that_is_gone_from_the_disk_brings_the_panel_back_with_a_note() {
+        let mut b = Bench::with(&["one", "two"]);
+        for file in fs::read_dir(b.temp.0.join("deck")).unwrap().flatten() {
+            fs::write(file.path(), "damaged").unwrap();
+        }
+        b.win_v();
+        b.key(VK_1);
+        b.until(|app| app.up.is_some());
+        assert!(b.visible() && b.app.up.as_ref().unwrap().panel.note.is_some());
+        assert_eq!(b.copied(), "two");
+    }
+
+    #[test]
+    fn a_paste_that_got_stuck_does_not_go_off_later() {
+        let b = Bench::with(&["one", "two"]);
+        let path = b.app.deck.path(Spot::Recent(1)).unwrap();
+        let long_ago = Instant::now() - Duration::from_secs(5);
+        b.app.clips.ask(crate::win::clips::Job::Paste { path, plain: false, target: 0, asked: long_ago });
+        sleep(Duration::from_millis(100));
+        assert_eq!(b.copied(), "two");
+    }
+
+    #[test]
+    fn everything_is_still_there_after_a_restart() {
+        let mut b = Bench::with(&["one", "two"]);
+        b.win_v();
+        b.key(VK_TAB);
+        let deck = Deck::open(&b.temp.0, Arc::new(Toy)).unwrap();
+        assert_eq!((deck.pins[0].head.line.as_str(), deck.recent[0].head.line.as_str()), ("two", "one"));
+    }
+
+    #[test]
+    fn removing_the_last_card_leaves_an_empty_panel() {
+        let mut b = Bench::with(&["one"]);
+        b.win_v();
+        b.key(VK_DELETE);
+        assert_eq!((b.app.deck.recent.len(), b.selected(), b.visible()), (0, None, true));
+        b.key(VK_RETURN);
+        assert!(b.visible());
+    }
+}
