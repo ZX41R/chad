@@ -89,37 +89,27 @@ fn swap_in(path: &Path, data: &[u8], flush: bool) -> io::Result<()> {
     fs::rename(&part, path)
 }
 
-/// A card on its way to the disk.
-pub struct Sealed {
-    pub card: Card,
-    path: PathBuf,
-    file: Vec<u8>,
-}
-
-impl Sealed {
-    /// Leaves it to Windows when the data really goes to the disk, a slow one takes up to
-    /// 300 ms for that and the next paste would have to wait. The price is losing a clip
-    /// when the power goes right after the copy.
-    pub fn save(&self) -> io::Result<()> {
-        swap_in(&self.path, &self.file, false)
-    }
-}
-
-/// Puts a clip into its own file and waits until it is safe there.
+/// Puts a clip into its own file and waits until it is safe there. Can be called from
+/// another thread than the deck's.
 pub fn write(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Card> {
-    let sealed = seal(dir, vault, head, body, at)?;
-    put(&sealed.path, &sealed.file)?;
-    Ok(sealed.card)
+    seal(dir, vault, head, body, at, true)
 }
 
-/// Everything except the disk. Safe to call from another thread than the deck's.
-pub fn seal(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Sealed> {
-    let lock = |plain: &[u8]| vault.lock(plain).ok_or(io::Error::other("could not seal the clip"));
+/// Leaves it to Windows when the data really goes to the disk. A slow one takes up to
+/// 300 ms for that, and the next paste would have to wait. The price is losing a clip
+/// when the power goes right after the copy.
+pub fn write_soon(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Card> {
+    seal(dir, vault, head, body, at, false)
+}
+
+fn seal(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64, flush: bool) -> io::Result<Card> {
+    let lock = |plain: &[u8]| vault.lock(plain).ok_or(io::Error::other("Could not seal the clip"));
     let (top, rest) = (lock(&head.to_bytes())?, lock(&body.to_bytes())?);
     let file = [MAGIC, &(top.len() as u32).to_le_bytes()[..], &top, &rest].concat();
 
     let at = free(dir, at);
-    Ok(Sealed { card: Card { head, at, slot: 0, bytes: file.len() as u64 }, path: path(dir, 0, at), file })
+    swap_in(&path(dir, 0, at), &file, flush)?;
+    Ok(Card { head, at, slot: 0, bytes: file.len() as u64 })
 }
 
 fn path(dir: &Path, slot: u32, at: u64) -> PathBuf {
@@ -252,12 +242,6 @@ impl Deck {
                 self.recent.pop();
             }
         }
-    }
-
-    /// For one that never made it to the disk.
-    pub fn forget(&mut self, at: u64) {
-        self.recent.retain(|c| c.at != at);
-        self.pins.retain(|c| c.at != at);
     }
 
     pub fn touch(&mut self, recent: usize, now: u64) -> io::Result<()> {

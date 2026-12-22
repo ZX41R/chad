@@ -10,7 +10,7 @@ use super::{
     wide,
 };
 use crate::{
-    deck::{Card, Chore, Vault, read, read_body, seal},
+    deck::{Card, Chore, Vault, read, read_body, write_soon},
     image::{fit, scale},
     text::wrap,
     view::{Face, Inside, Size},
@@ -45,8 +45,6 @@ pub enum News {
     /// Everything that is on the disk. Comes once, before all others.
     Deck(Vec<Card>),
     Card(Card),
-    /// The disk did not take that one, and why.
-    Lost(u64, String),
     Inside(u64, Inside),
     /// A paste did not work, and why.
     Failed(String),
@@ -126,7 +124,7 @@ impl Drop for Clips {
 }
 
 fn refused(e: &io::Error) -> String {
-    format!("The disk said no, error {}", e.raw_os_error().unwrap_or(0))
+    e.raw_os_error().map_or(e.to_string(), |code| format!("The disk said no, error {code}"))
 }
 
 fn named(hwnd: HWND) -> String {
@@ -192,12 +190,10 @@ impl Worker {
         let clip = self.board.read();
         self.waiting(None);
         let Some((head, body)) = clip else { return };
-        let Ok(sealed) = seal(&self.dir, &*self.vault, head, &body, clock()) else { return };
-        // the disk can take its time, whoever opens the panel now wants to see it
-        self.say(News::Card(sealed.card.clone()));
-        if let Err(e) = sealed.save() {
-            self.say(News::Lost(sealed.card.at, refused(&e)));
-        }
+        self.say(match write_soon(&self.dir, &*self.vault, head, &body, clock()) {
+            Ok(card) => News::Card(card),
+            Err(e) => News::Note(refused(&e)),
+        });
     }
 
     fn work(&self, job: Job) {

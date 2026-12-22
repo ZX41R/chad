@@ -124,6 +124,8 @@ pub fn import(pinned: &Path, dir: &Path, vault: &dyn Vault, deck: &mut Deck) -> 
 
     let mut moved = Moved::default();
     for (at, item) in items {
+        // Windows only keeps the second, and no two pins may have the same time
+        let at = (at..).find(|at| deck.pins.iter().all(|c| c.at != *at)).unwrap_or(at);
         let done = read_pin(&item).is_some_and(|(head, body)| {
             deck.pins.iter().any(|c| c.head.same_as(&head)) || write(dir, vault, head, &body, at).and_then(|card| deck.adopt(card)).is_ok()
         });
@@ -416,6 +418,20 @@ pub mod tests {
         let mut deck = open(&t);
         assert_eq!(import(&root, &t.0, &Toy, &mut deck), Moved { pins: 1, lost: 2 });
         assert_eq!(deck.pins[0].head.line, "fine");
+    }
+
+    /// Windows only keeps the second. With the same time they would get the same name, and
+    /// moving one would overwrite the other.
+    #[test]
+    fn two_pins_from_the_same_second_stay_two() {
+        let (t, w) = (Temp::new(), Temp::new());
+        let time = "2026-09-28T10:00:00Z";
+        let root = pinned(&w, &[(ID[0], time, &[(TEXT, protect(&units("one")))]), (ID[1], time, &[(TEXT, protect(&units("two")))])]);
+        let mut deck = open(&t);
+        assert_eq!(import(&root, &t.0, &Toy, &mut deck).pins, 2);
+        assert_ne!(deck.pins[0].at, deck.pins[1].at);
+        deck.swap(0, 1).unwrap();
+        assert_eq!(open(&t).pins, deck.pins);
     }
 
     #[test]

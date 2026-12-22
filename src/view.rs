@@ -173,10 +173,12 @@ impl Size {
         self.px(41)
     }
 
-    /// Pins shown at once. Recent clips get room for three rows before the pins get theirs.
-    fn pins_shown(&self, count: usize, h: i32) -> usize {
-        let left = h - self.edge() - self.foot() - self.split() - 3 * self.row();
-        count.min(KEYS).min((left / self.row()).max(1) as usize)
+    /// Pins shown at once. The first three recent clips get their room before the pins do.
+    fn pins_shown(&self, deck: &Deck, h: i32) -> usize {
+        let split = if deck.recent.is_empty() { 0 } else { self.split() };
+        let recent: i32 = deck.recent.iter().take(3).map(|c| self.row_h(c)).sum();
+        let left = h - self.edge() - self.foot() - split - recent;
+        deck.pins.len().min(KEYS).min((left / self.row()).max(1) as usize)
     }
 
     /// From one line to the next in there.
@@ -188,9 +190,7 @@ impl Size {
 /// How tall the panel wants to be, with `room` as the limit.
 pub fn height(deck: &Deck, look: bool, size: &Size, room: i32) -> i32 {
     let mut h = size.edge() + size.foot();
-    if !deck.pins.is_empty() {
-        h += size.pins_shown(deck.pins.len(), room) as i32 * size.row();
-    }
+    h += size.pins_shown(deck, room) as i32 * size.row();
     h += match (deck.pins.is_empty(), deck.recent.is_empty()) {
         (true, true) => 3 * size.row(),
         (false, false) => size.split(),
@@ -219,7 +219,7 @@ pub fn page(panel: &mut Panel, deck: &Deck, size: &Size, h: i32, ruler: &Ruler) 
 
     let (pins, sel) = (panel.pins.len(), panel.sel);
     if pins > 0 {
-        let shown = size.pins_shown(pins, h);
+        let shown = size.pins_shown(deck, h).min(pins);
         let top = &mut panel.top.0;
         if sel < pins {
             *top = (*top).clamp((sel + 1).saturating_sub(shown), sel);
@@ -631,6 +631,23 @@ mod tests {
         assert!(rows(&empty).rows.is_empty());
         // one line above the hints, one between pins and the rest if there is a rest
         assert_eq!((rows(&few).lines.len(), rows(&pins).lines.len()), (2, 1));
+    }
+
+    /// Right after setup there are pins and hardly anything else.
+    #[test]
+    fn everything_planned_for_is_there_and_nothing_stays_blank() {
+        let s = Size::new(96);
+        for (pins, recent) in [0, 1, 4, 10, 14].into_iter().flat_map(|p| [0, 1, 2, 5, 12].map(|r| (p, r))).skip(1) {
+            let t = Temp::new();
+            let d = deck(&t, pins, recent);
+            for room in [300, 420, 500, 640, 2000] {
+                let h = height(&d, false, &s, room);
+                let page = page(&mut Panel::open(&d), &d, &s, h, &six);
+                let shown = page.rows.iter().filter(|r| matches!(r.spot, Spot::Pin(_))).count();
+                assert!(h <= room && page.rows.last().unwrap().at.bottom == h - s.foot(), "{pins} {recent} {room}: {h}");
+                assert!(room < 2000 || (shown, page.rows.len() - shown) == (pins.min(10), recent.min(9)), "{pins} {recent}: {shown}");
+            }
+        }
     }
 
     #[test]

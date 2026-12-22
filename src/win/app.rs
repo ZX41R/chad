@@ -351,14 +351,6 @@ impl App {
                         up.panel.refresh(&self.deck, keep);
                     }
                 }
-                News::Lost(at, why) => {
-                    let keep = self.selected();
-                    self.deck.forget(at);
-                    if let Some(up) = &mut self.up {
-                        up.panel.refresh(&self.deck, keep);
-                        up.panel.note = Some(why);
-                    }
-                }
                 News::Inside(at, inside) => match &mut self.up {
                     Some(up) if up.inside_of == at => up.inside = inside,
                     _ => {}
@@ -696,8 +688,6 @@ mod tests {
                 b.copy(text);
                 b.until(|app| app.deck.recent.len() == i + 1);
             }
-            // they are in the list before the disk has them
-            b.until(|app| (0..texts.len()).all(|i| app.deck.path(Spot::Recent(i)).unwrap().exists()));
             b
         }
 
@@ -805,25 +795,19 @@ mod tests {
         assert_eq!(b.lines(), ["two", "one"]);
     }
 
-    /// A slow one can take a second, and by then the panel may be open.
+    /// Even if it is the same thing again, which takes the place of the older one.
     #[test]
-    fn a_copy_shows_up_before_the_disk_has_it() {
-        let b = Bench::new();
-        fs::remove_dir_all(b.temp.0.join("deck")).unwrap();
-        b.copy("no room for this");
-        let news = b.app.clips.news.recv_timeout(Duration::from_secs(3));
-        assert!(matches!(&news, Ok(News::Card(card)) if card.head.line == "no room for this"));
-    }
-
-    #[test]
-    fn a_copy_the_disk_does_not_take_goes_away_again() {
+    fn a_copy_the_disk_does_not_take_costs_nothing() {
         let mut b = Bench::with(&["one"]);
         b.app.show();
-        fs::remove_dir_all(b.temp.0.join("deck")).unwrap();
-        b.copy("no room for this");
+        let (deck, away) = (b.temp.0.join("deck"), b.temp.0.join("away"));
+        fs::rename(&deck, &away).unwrap();
+        b.copy("one");
         b.until(|app| app.up.as_ref().unwrap().panel.note.is_some());
-        assert_eq!(b.lines(), ["one"]);
+        b.wait(50);
+        fs::rename(&away, &deck).unwrap();
         assert!(b.app.up.as_ref().unwrap().panel.note.as_ref().unwrap().starts_with("The disk said no"));
+        assert!(b.lines() == ["one"] && b.app.deck.body(Spot::Recent(0)).is_some());
     }
 
     #[test]

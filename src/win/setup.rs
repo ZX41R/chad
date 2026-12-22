@@ -93,7 +93,9 @@ fn start(home: &Path) {
         if !wait(60, has_win_v) {
             let _ = quit();
             give_back(&hive);
-            tell("That didn't work", "Explorer doesn't let go of Win+V on this Windows.\n\nEverything is back the way it was.");
+            // or it goes on without Win+V until the next logon
+            restart_explorer();
+            tell("That didn't work", "Something else holds on to Win+V, maybe another clipboard program.\n\nEverything is back the way it was.");
             return;
         }
     } else {
