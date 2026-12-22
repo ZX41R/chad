@@ -5,6 +5,7 @@ pub mod deck;
 pub mod dib;
 pub mod dither;
 pub mod font;
+pub mod notice;
 pub mod panel;
 pub mod place;
 pub mod text;

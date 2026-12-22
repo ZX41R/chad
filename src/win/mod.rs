@@ -1,6 +1,7 @@
 //! Everything that talks to Windows.
 
 pub mod app;
+pub mod ask;
 pub mod board;
 pub mod caret;
 pub mod clips;
@@ -11,6 +12,7 @@ pub mod keys;
 pub mod private;
 pub mod registry;
 pub mod seal;
+pub mod setup;
 pub mod takeover;
 
 use std::{

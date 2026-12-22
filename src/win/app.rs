@@ -38,7 +38,8 @@ pub const CLASS: &str = "chad";
 pub const SHOW: u32 = WM_APP + 1;
 pub const QUIT: u32 = WM_APP + 2;
 const NEWS: u32 = WM_APP + 3;
-const RETRY: u32 = WM_APP + 4;
+/// Try to get Win+V again.
+pub const RETRY: u32 = WM_APP + 4;
 const TICK: usize = 1;
 
 pub struct App {
@@ -85,6 +86,18 @@ impl App {
         let hwnd = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
         Ok(App { hwnd, deck, clips, caret: Caret::new(), win_v: keys::take_win_v(hwnd), up: None, held: None })
+    }
+
+    /// Until somebody posts QUIT.
+    pub fn run(mut self) {
+        unsafe {
+            let mut msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if !self.handle(&msg) {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
     }
 
     /// True when the message was for the panel and is done with.
@@ -194,6 +207,7 @@ impl App {
         let admin = !target.is_null() && out_of_reach(target);
         panel.note = match self.clips.stuck_on() {
             Some(who) => Some(format!("{who} is blocking the clipboard")),
+            None if !self.win_v && cfg!(not(test)) => Some("explorer still has win+v, sign out once".into()),
             None if admin => Some("admin window, press ctrl+v there yourself".into()),
             None => None,
         };

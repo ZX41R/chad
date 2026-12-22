@@ -38,10 +38,14 @@ const HOTKEYS: &str = "DisabledHotkeys";
 /// Stands for a value that did not exist.
 const ABSENT: u32 = 2;
 
+pub fn claimed(hive: &Hive) -> bool {
+    hive.number(OURS, "saved").is_some()
+}
+
 /// Turns the Windows history off, frees Win+V and starts chad at logon.
 pub fn claim(hive: &Hive, exe: &Path) -> bool {
     let hotkeys = hive.text(ADVANCED, HOTKEYS);
-    if hive.number(OURS, "saved").is_none() {
+    if !claimed(hive) {
         hive.set_number(OURS, HISTORY, hive.number(CLIPBOARD, HISTORY).unwrap_or(ABSENT));
         if let Some(old) = &hotkeys {
             hive.set_text(OURS, HOTKEYS, old);
@@ -57,7 +61,7 @@ pub fn claim(hive: &Hive, exe: &Path) -> bool {
 /// Puts everything back the way `claim` found it.
 pub fn give_back(hive: &Hive) {
     hive.delete(RUN, "chad");
-    if hive.number(OURS, "saved").is_none() {
+    if !claimed(hive) {
         return;
     }
     match hive.number(OURS, HISTORY) {
@@ -90,6 +94,17 @@ pub struct Moved {
 /// Where Windows keeps its pins.
 pub fn windows_pins() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\Windows\\Clipboard\\Pinned"))
+}
+
+/// Reads the pins without keeping them.
+pub fn count(pinned: &Path) -> Moved {
+    let (read, lost): (Vec<_>, Vec<_>) = pins(pinned).into_iter().partition(|p| read_pin(p).is_some());
+    Moved { pins: read.len(), lost: lost.len() }
+}
+
+/// The folder of every pin.
+pub fn pins(pinned: &Path) -> Vec<PathBuf> {
+    folders(pinned).iter().flat_map(|set| folders(set)).collect()
 }
 
 /// Copies the pins of the Windows history into the deck, newest on F1.
@@ -186,8 +201,9 @@ fn timestamp(list: &str, id: &str) -> Option<u64> {
 }
 
 /// Explorer reads DisabledHotkeys when it starts. Asks it to close the way an
-/// installer does, then brings it back. True once there is a desktop again.
-pub fn restart_explorer() -> bool {
+/// installer does, then brings it back. `between` runs while there is none, which is a
+/// good moment to take Win+V. True once there is a desktop again.
+pub fn restart_explorer(between: impl Fn()) -> bool {
     unsafe {
         let mut id = 0;
         GetWindowThreadProcessId(GetShellWindow(), &mut id);
@@ -204,6 +220,7 @@ pub fn restart_explorer() -> bool {
         if RmStartSession(&mut session, 0, key.as_mut_ptr()) == 0 {
             if RmRegisterResources(session, 0, null(), 1, &shell, 0, null()) == 0 && RmShutdown(session, 0, None) == 0 {
                 WaitForSingleObject(process, 10_000);
+                between();
                 RmRestart(session, 0, None);
             }
             RmEndSession(session);
@@ -226,7 +243,7 @@ pub fn restart_explorer() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
         clip::{Format, Kind},
@@ -319,7 +336,7 @@ mod tests {
     }
 
     /// Protects bytes exactly like the clipboard service does.
-    fn protect(data: &[u8]) -> Vec<u8> {
+    pub fn protect(data: &[u8]) -> Vec<u8> {
         unsafe {
             let (mut how, mut out, mut len) = (null_mut(), null_mut(), 0);
             assert_eq!(NCryptCreateProtectionDescriptor(wide("LOCAL=user").as_ptr(), 0, &mut how), 0);
@@ -328,12 +345,12 @@ mod tests {
         }
     }
 
-    fn units(s: &str) -> Vec<u8> {
+    pub fn units(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
     }
 
     /// Lays out a Pinned folder: id, timestamp, then file name and content of each format.
-    fn pinned(t: &Temp, items: &[(&str, &str, &[(&str, Vec<u8>)])]) -> PathBuf {
+    pub fn pinned(t: &Temp, items: &[(&str, &str, &[(&str, Vec<u8>)])]) -> PathBuf {
         let root = t.0.join("Pinned");
         let set = root.join("{6E5060FA-167B-439D-8DA4-DD51A7D9D3A9}");
         let mut list = Vec::new();
@@ -351,7 +368,7 @@ mod tests {
         root
     }
 
-    const TEXT: &str = "VGV4dA==";
+    pub const TEXT: &str = "VGV4dA==";
     const HTML: &str = "SFRNTCBGb3JtYXQ=";
     const DIB: &str = "RGV2aWNlSW5kZXBlbmRlbnRCaXRtYXA=";
     const ID: [&str; 3] = ["{00000000-0000-0000-0000-000000000001}", "{00000000-0000-0000-0000-000000000002}", "{00000000-0000-0000-0000-000000000003}"];

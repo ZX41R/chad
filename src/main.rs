@@ -1,3 +1,11 @@
 #![windows_subsystem = "windows"]
 
-fn main() {}
+#[cfg(windows)]
+fn main() {
+    chad::win::setup::main();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("chad is for Windows");
+}

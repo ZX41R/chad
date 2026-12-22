@@ -23,11 +23,11 @@ pub const COLORS: [[u8; 3]; 8] = [
 ];
 pub const BLACK: u8 = 0;
 pub const BONE: u8 = 1;
-const DIM: u8 = 2;
+pub const DIM: u8 = 2;
 const MID: u8 = 3;
-const FAINT: u8 = 4;
+pub const FAINT: u8 = 4;
 const SOOT: u8 = 5;
-const TAN: u8 = 6;
+pub const TAN: u8 = 6;
 const RED: u8 = 7;
 
 /// Pins with a function key. An XT keyboard had ten.
@@ -92,7 +92,7 @@ impl Size {
     }
 
     /// A quarter of a line.
-    fn unit(&self) -> i32 {
+    pub fn unit(&self) -> i32 {
         self.ch / 4
     }
 
@@ -109,7 +109,7 @@ impl Size {
         self.stamp_x() + COLUMNS as i32 * self.pitch() + 2 * self.cw
     }
 
-    fn right(&self) -> i32 {
+    pub fn right(&self) -> i32 {
         self.w - 2 * self.cw
     }
 
@@ -117,7 +117,7 @@ impl Size {
         10 * self.unit() + 1
     }
 
-    fn footer(&self) -> i32 {
+    pub fn footer(&self) -> i32 {
         8 * self.unit() + 1
     }
 
@@ -135,6 +135,10 @@ impl Size {
 
     fn zoom(&self) -> i32 {
         (self.ch / 16).max(1)
+    }
+
+    pub fn text(&self, c: &mut Canvas, x: i32, y: i32, right: i32, text: &str, color: u8) -> i32 {
+        c.text(x, y, right, &self.face, self.times, text, color)
     }
 
     /// Everything around the pins except the pins.
@@ -328,7 +332,7 @@ struct Pen<'a> {
 
 impl Pen<'_> {
     fn text(&mut self, x: i32, y: i32, right: i32, text: &str, color: u8) -> i32 {
-        self.c.text(x, y, right, &self.size.face, self.size.times, text, color)
+        self.size.text(self.c, x, y, right, text, color)
     }
 
     /// Any text at all, cut with an ellipsis when it is too long. Returns where it ended.
