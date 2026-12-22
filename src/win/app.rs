@@ -147,7 +147,7 @@ impl App {
 
     fn key(&mut self, key: Key, vk: Option<u16>) {
         let Some(up) = &mut self.up else { return };
-        up.walked |= key == Key::Walk;
+        up.walked |= key == Key::Walk && !up.panel.recent.is_empty();
         let noted = !up.admin && up.panel.note.take().is_some();
         match up.panel.key(key, &self.deck) {
             Act::Nothing if noted => self.draw(),
@@ -254,7 +254,12 @@ impl App {
     }
 
     fn paste(&mut self, mut spot: Spot, plain: bool, vk: Option<u16>) {
-        let Some(up) = &self.up else { return };
+        let Some(up) = &mut self.up else { return };
+        // it would only close the panel and then not paste
+        if let Some(who) = self.clips.stuck_on() {
+            up.panel.note = Some(format!("{who} is blocking the clipboard"));
+            return self.draw();
+        }
         let target = if up.admin { 0 } else { up.target as usize };
         if let Spot::Recent(i) = spot
             && self.deck.touch(i, clock()).is_ok()
@@ -744,6 +749,51 @@ mod tests {
         b.key(VK_TAB);
         let deck = Deck::open(&b.temp.0, Arc::new(Toy)).unwrap();
         assert_eq!((deck.pins[0].head.line.as_str(), deck.recent[0].head.line.as_str()), ("two", "one"));
+    }
+
+    /// Win+V, V again with Win still down, then letting go.
+    fn walk(b: &mut Bench) {
+        b.win_v();
+        b.app.up.as_mut().unwrap().riding = true;
+        b.win_v();
+        b.app.tick();
+        b.wait(150);
+    }
+
+    #[test]
+    fn letting_go_of_win_after_a_walk_pastes() {
+        let mut b = Bench::with(&["one", "two", "three"]);
+        walk(&mut b);
+        assert_eq!((b.copied().as_str(), b.visible()), ("two", false));
+    }
+
+    #[test]
+    fn a_walk_with_a_single_card_pastes_that_one() {
+        let mut b = Bench::with(&["only"]);
+        b.board.copy(&[]);
+        walk(&mut b);
+        assert_eq!(b.copied(), "only");
+    }
+
+    #[test]
+    fn a_walk_with_nothing_but_pins_pastes_nothing() {
+        let mut b = Bench::with(&["secret"]);
+        b.win_v();
+        b.key(VK_TAB);
+        b.key(VK_ESCAPE);
+        b.board.copy(&[]);
+        walk(&mut b);
+        assert_eq!((b.copied().as_str(), b.visible()), ("", true));
+    }
+
+    #[test]
+    fn while_a_program_blocks_the_clipboard_picking_says_so() {
+        let mut b = Bench::with(&["one"]);
+        b.win_v();
+        b.app.clips.pretend_to_be_stuck();
+        b.key(VK_1);
+        assert!(b.visible());
+        assert!(b.app.up.as_ref().unwrap().panel.note.as_ref().unwrap().contains("blocking the clipboard"));
     }
 
     #[test]

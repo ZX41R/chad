@@ -84,6 +84,11 @@ impl Clips {
         unsafe { PostMessageW(self.hwnd as HWND, JOB, 0, 0) };
     }
 
+    #[cfg(test)]
+    pub fn pretend_to_be_stuck(&self) {
+        *self.since.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(5));
+    }
+
     /// The program everybody is waiting for, if there is one.
     pub fn stuck_on(&self) -> Option<String> {
         let since = (*self.since.lock().ok()?)?;

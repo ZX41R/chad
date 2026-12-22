@@ -1,7 +1,7 @@
 //! Packs and encrypts. The key is random and wrapped by Windows for this account,
 //! so the files are noise to anybody else.
 
-use crate::deck::Vault;
+use crate::deck::{Vault, put};
 use std::{fs, io, path::Path, ptr::{null, null_mut}};
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*, Storage::Compression::*};
 
@@ -25,9 +25,7 @@ impl Safe {
                 let mut key = [0; 32];
                 random(&mut key).ok_or(io::Error::other("no random numbers"))?;
                 fs::create_dir_all(dir)?;
-                let part = dir.join("key.part");
-                fs::write(&part, dpapi(&key, true)?)?;
-                fs::rename(&part, &path)?;
+                put(&path, &dpapi(&key, true)?)?;
                 Ok(Safe { key })
             }
             Err(e) => Err(e),

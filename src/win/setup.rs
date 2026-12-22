@@ -18,7 +18,7 @@ use super::{
     wide,
 };
 use crate::{
-    deck::{Deck, Spot},
+    deck::{Deck, Spot, put},
     notice::Notice,
 };
 use std::{
@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, GetLastError, HWND, NTE_BAD_KEY_STATE},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, GetLastError, HWND, NTE_BAD_KEY_STATE, WAIT_OBJECT_0},
     System::{Recovery::*, Threading::*},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
@@ -46,57 +46,84 @@ pub fn main() {
 }
 
 fn run(home: &Path) {
-    unsafe {
-        CreateMutexW(null(), 0, wide("Local\\chad").as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
-        }
-        RegisterApplicationRestart(wide("run").as_ptr(), RESTART_NO_REBOOT);
+    if !alone("Local\\chad") {
+        return;
     }
+    unsafe { RegisterApplicationRestart(wide("run").as_ptr(), RESTART_NO_REBOOT) };
     match safe(home).and_then(|vault| App::new(home, vault)) {
         Ok(app) => app.run(),
         Err(e) => tell("CHAD CANNOT OPEN ITS CARDS", &[&e.to_string(), "", "Nothing was deleted. They are in %LOCALAPPDATA%\\chad."]),
     }
 }
 
+/// False when another process got here first. Holds on to it until this one ends.
+fn alone(name: &str) -> bool {
+    unsafe {
+        CreateMutexW(null(), 0, wide(name).as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+/// Starts the installed one. True once it is up.
+fn bring_up(own: &Path) -> bool {
+    if find().is_null() {
+        launch(&format!("\"{}\" run", own.display()));
+        wait(|| !find().is_null());
+    }
+    !find().is_null()
+}
+
 /// Somebody opened chad.exe by hand.
 fn start(home: &Path) {
     let (Some(pinned), Ok(exe)) = (windows_pins(), env::current_exe()) else { return };
+    if !alone("Local\\chad.setup") {
+        return;
+    }
     let (hive, own) = (Hive::default(), home.join("chad.exe"));
     let first = !claimed(&hive);
     if first && !ask(&welcome(count(&pinned))) {
         return;
     }
-    let moved = match first {
-        _ if !first && exe == own => Ok(()),
-        // a running one holds on to its file
-        _ => {
-            quit();
-            if first { move_in(home, &exe, &pinned).map(|_| ()) } else { put(&exe, &own) }
-        }
-    };
-    if let Err(e) = moved {
-        tell("THAT DID NOT WORK", &[&e.to_string(), "", "Windows keeps Win+V, nothing was changed."]);
-        return;
-    }
-    if first && !claim(&hive, &own) {
-        give_back(&hive);
-        tell("THAT DID NOT WORK", &["The registry did not take the change.", "", "Windows keeps Win+V, nothing was changed."]);
-        return;
-    }
-    if find().is_null() {
-        launch(&format!("\"{}\" run", own.display()));
-        wait(|| !find().is_null());
-    }
     if first {
+        if let Err(e) = take_over(home, &exe, &own, &pinned, &hive) {
+            tell("THAT DID NOT WORK", &[&e.to_string(), "", "Windows keeps Win+V."]);
+            return;
+        }
         restart_explorer(|| poke(RETRY));
         // the new desktop still shuffles the focus around for a moment
         sleep(Duration::from_millis(1200));
+    } else {
+        // a running one holds on to its file
+        let updated = if exe == own { Ok(()) } else { quit().and_then(|()| put(&own, &fs::read(&exe)?)) };
+        let up = bring_up(&own);
+        if let Err(e) = updated {
+            tell("THE UPDATE DID NOT WORK", &[&e.to_string(), "", "The one you had is still in place."]);
+        } else if !up {
+            tell("CHAD DOES NOT START", &["Something stops it, maybe the antivirus.", "", "Win+R, chad undo, gives Win+V back to Windows."]);
+        }
     }
     poke(SHOW);
 }
 
+/// Everything up to the Explorer restart. If any of it fails, Windows is as it was.
+fn take_over(home: &Path, exe: &Path, own: &Path, pinned: &Path, hive: &Hive) -> io::Result<()> {
+    quit()?;
+    move_in(home, exe, pinned)?;
+    // it has to run before Windows lets go of anything
+    let result = match bring_up(own) {
+        false => Err(io::Error::other("chad.exe does not start, maybe the antivirus stops it.")),
+        true if claim(hive, own) => return Ok(()),
+        true => Err(io::Error::other("The registry did not take the change.")),
+    };
+    give_back(hive);
+    let _ = quit();
+    result
+}
+
 fn undo(home: &Path) {
+    if !alone("Local\\chad.setup") {
+        return;
+    }
     let hive = Hive::default();
     if !claimed(&hive) {
         return tell("NOTHING TO UNDO", &["Win+V is with Windows already."]);
@@ -113,10 +140,10 @@ fn undo(home: &Path) {
         no: "esc leave it",
     };
     if ask(&question) {
-        quit();
+        let _ = quit();
         give_back(&hive);
-        if let Some(pinned) = windows_pins() {
-            let _ = restore_pins(home, &pinned);
+        if let Some(Err(e)) = windows_pins().map(|pinned| restore_pins(home, &pinned)) {
+            tell("WINDOWS DID NOT GET ITS PINS BACK", &[&e.to_string(), "", "They are in %LOCALAPPDATA%\\chad\\windows-pins."]);
         }
         restart_explorer(|| ());
     }
@@ -165,16 +192,17 @@ fn wait(done: impl Fn() -> bool) {
 }
 
 /// Ends a running chad and waits until its file is free.
-fn quit() {
+fn quit() -> io::Result<()> {
     unsafe {
         let mut id = 0;
         GetWindowThreadProcessId(find(), &mut id);
         let process = if id == 0 { null_mut() } else { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) };
         poke(QUIT);
+        let gone = process.is_null() || WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
         if !process.is_null() {
-            WaitForSingleObject(process, 5000);
             CloseHandle(process);
         }
+        if gone { Ok(()) } else { Err(io::Error::other("The one that is running does not want to end.")) }
     }
 }
 
@@ -182,7 +210,12 @@ fn quit() {
 /// be sure they made it. Changes nothing outside of `home`.
 pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
     fs::create_dir_all(home)?;
-    put(exe, &home.join("chad.exe"))?;
+    let own = home.join("chad.exe");
+    if exe != own {
+        // not fs::copy, that would bring along the mark Windows puts on downloads, and
+        // then ask about it at every logon
+        put(&own, &fs::read(exe)?)?;
+    }
     if !takeover::pins(pinned).is_empty() {
         let (copy, new) = (home.join("windows-pins"), home.join("windows-pins.new"));
         copy_folder(pinned, &new)?;
@@ -195,23 +228,15 @@ pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
     let vault = safe(home)?;
     let mut deck = Deck::open(home, vault.clone())?;
     let moved = import(pinned, home, &*vault, &mut deck);
+    if moved.pins < count(pinned).pins {
+        return Err(io::Error::other("Not every pin could be copied. Is the disk full?"));
+    }
     let written = Deck::open(home, vault)?;
     let whole = (0..written.pins.len()).all(|i| written.body(Spot::Pin(i)).is_some());
     if written.pins != deck.pins || !whole {
         return Err(io::Error::other("The pins did not arrive in one piece."));
     }
     Ok(moved)
-}
-
-/// Not fs::copy, that would bring along the mark Windows puts on downloads, and then
-/// ask about it at every logon.
-fn put(exe: &Path, own: &Path) -> io::Result<()> {
-    if exe == own {
-        return Ok(());
-    }
-    let new = own.with_extension("new");
-    fs::write(&new, fs::read(exe)?)?;
-    fs::rename(&new, own)
 }
 
 fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
@@ -222,7 +247,7 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
         if entry.file_type()?.is_dir() {
             copy_folder(&entry.path(), &to)?;
         } else {
-            fs::copy(entry.path(), to)?;
+            put(&to, &fs::read(entry.path())?)?;
         }
     }
     Ok(())
@@ -310,6 +335,17 @@ mod tests {
         let (exe, root) = windows(&w, true);
         assert_eq!(move_in(&t.0, &exe, &root).unwrap(), Moved { pins: 1, lost: 1 });
         assert!(t.0.join("windows-pins").join("{6E5060FA-167B-439D-8DA4-DD51A7D9D3A9}").join(ID[1]).join(TEXT).exists());
+    }
+
+    /// Both pins can be read, but one of them cannot be written.
+    #[test]
+    fn a_pin_that_does_not_arrive_stops_the_move() {
+        let (w, t) = (Temp::new(), Temp::new());
+        let (exe, root) = windows(&w, false);
+        safe(&t.0).unwrap();
+        let in_the_way = t.0.join("deck").join(format!("{:012x}.part", 1_790_589_600_000u64));
+        fs::create_dir_all(in_the_way).unwrap();
+        assert!(move_in(&t.0, &exe, &root).is_err());
     }
 
     #[test]

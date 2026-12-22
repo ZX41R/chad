@@ -8,7 +8,7 @@
 use crate::clip::{Body, Head};
 use std::{
     fs, io,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -50,17 +50,25 @@ const MAGIC: &[u8; 5] = b"chad\x01";
 const START: usize = MAGIC.len() + 4;
 const MAX_HEAD: usize = 1 << 20;
 
+/// Writes a file so that it is there in full or not at all, also after a power cut.
+pub fn put(path: &Path, data: &[u8]) -> io::Result<()> {
+    let part = path.with_extension("part");
+    let mut file = fs::File::create(&part)?;
+    file.write_all(data)?;
+    // or the new name could make it to the disk before the data does
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&part, path)
+}
+
 /// Seals a clip into its own file. Safe to call from another thread than the deck's.
 pub fn write(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Card> {
     let lock = |plain: &[u8]| vault.lock(plain).ok_or(io::Error::other("could not seal the clip"));
     let (top, rest) = (lock(&head.to_bytes())?, lock(&body.to_bytes())?);
     let file = [MAGIC, &(top.len() as u32).to_le_bytes()[..], &top, &rest].concat();
 
-    // written under another name first, so a crash never leaves half a card
     let at = free(dir, at);
-    let part = dir.join("deck").join(format!("{at:012x}.part"));
-    fs::write(&part, &file)?;
-    fs::rename(&part, path(dir, 0, at))?;
+    put(&path(dir, 0, at), &file)?;
     Ok(Card { head, at, slot: 0, bytes: file.len() as u64 })
 }
 
