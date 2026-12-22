@@ -6,7 +6,7 @@ use super::{
     clock, keys, program, wide,
 };
 use crate::{
-    deck::{Card, Vault, read_body, write},
+    deck::{Card, Chore, Vault, read_body, write},
     dither::{dither, fit},
     text::wrap,
     view::Inside,
@@ -30,6 +30,8 @@ use windows_sys::Win32::{
 pub enum Job {
     /// Load a card for the look view. The room for it in letters and in pixels.
     Look { at: u64, path: PathBuf, letters: (i32, i32), pixels: (u32, u32) },
+    /// The deck changed, the files have to follow.
+    Chore(Chore),
     /// Put a card on the clipboard and press ctrl+v in `target`, unless that is null.
     Paste { path: PathBuf, plain: bool, target: usize, asked: Instant },
 }
@@ -39,6 +41,8 @@ pub enum News {
     Inside(u64, Inside),
     /// A paste did not work, and why.
     Failed(String),
+    /// Worth a note if the panel is up.
+    Note(String),
 }
 
 pub struct Clips {
@@ -82,6 +86,16 @@ impl Clips {
     pub fn ask(&self, job: Job) {
         let _ = self.jobs.send(job);
         unsafe { PostMessageW(self.hwnd as HWND, JOB, 0, 0) };
+    }
+
+    /// Keeps the files in step with the deck. In the same line as the pastes, so a
+    /// card is always read under the name it has by then.
+    pub fn helper(&self) -> Box<dyn Fn(Chore)> {
+        let (jobs, hwnd) = (self.jobs.clone(), self.hwnd);
+        Box::new(move |chore| {
+            let _ = jobs.send(Job::Chore(chore));
+            unsafe { PostMessageW(hwnd as HWND, JOB, 0, 0) };
+        })
     }
 
     #[cfg(test)]
@@ -165,6 +179,19 @@ impl Worker {
     fn work(&self, job: Job) {
         match job {
             Job::Look { at, path, letters, pixels } => self.say(News::Inside(at, self.look(&path, letters, pixels))),
+            Job::Chore(chore) => {
+                let mut result = chore.run();
+                for _ in 0..4 {
+                    if result.is_err() {
+                        // an antivirus may be looking at the file right now
+                        thread::sleep(Duration::from_millis(50));
+                        result = chore.run();
+                    }
+                }
+                if let Err(e) = result {
+                    self.say(News::Note(format!("the disk said no, error {}", e.raw_os_error().unwrap_or(0))));
+                }
+            }
             Job::Paste { path, plain, target, asked } => {
                 let Some(body) = read_body(&path, &*self.vault) else {
                     return self.say(News::Failed("that card cannot be read".into()));

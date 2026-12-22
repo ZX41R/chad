@@ -35,12 +35,34 @@ pub enum Spot {
     Recent(usize),
 }
 
+/// Something to do on the disk.
+#[derive(Debug)]
+pub enum Chore {
+    Rename(PathBuf, PathBuf),
+    Remove(PathBuf),
+}
+
+impl Chore {
+    pub fn run(&self) -> io::Result<()> {
+        match self {
+            Chore::Rename(from, to) => fs::rename(from, to),
+            Chore::Remove(path) => match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
 pub struct Deck {
     pub pins: Vec<Card>,
     /// Newest first.
     pub recent: Vec<Card>,
     pub max_cards: usize,
     pub max_bytes: u64,
+    /// Who does the work on the disk. A disk can take a second to answer, so the panel
+    /// has somebody else do it. Without a helper it happens right here.
+    pub helper: Option<Box<dyn Fn(Chore)>>,
     dir: PathBuf,
     vault: Arc<dyn Vault>,
 }
@@ -103,13 +125,6 @@ fn read_head(path: &Path, vault: &dyn Vault) -> Option<(Head, u64)> {
     Some((Head::from_bytes(&vault.unlock(&top)?)?, file.metadata().ok()?.len()))
 }
 
-fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
 impl Deck {
     /// Files that cannot be read are skipped and left where they are.
     pub fn open(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<Deck> {
@@ -118,6 +133,7 @@ impl Deck {
             recent: Vec::new(),
             max_cards: 500,
             max_bytes: 128 << 20,
+            helper: None,
             dir: dir.into(),
             vault,
         };
@@ -168,7 +184,7 @@ impl Deck {
     pub fn insert(&mut self, card: Card) {
         // one giant clip would push out everything else
         if card.bytes > self.max_bytes / 4 {
-            let _ = remove_file(&path(&self.dir, 0, card.at));
+            let _ = self.chore(Chore::Remove(path(&self.dir, 0, card.at)));
             return;
         }
         for i in (0..self.recent.len()).rev() {
@@ -188,8 +204,8 @@ impl Deck {
 
     pub fn touch(&mut self, recent: usize, now: u64) -> io::Result<()> {
         let Some(card) = self.recent.get(recent) else { return Ok(()) };
-        let at = free(&self.dir, now);
-        fs::rename(path(&self.dir, 0, card.at), path(&self.dir, 0, at))?;
+        let at = self.free_time(now);
+        self.chore(Chore::Rename(path(&self.dir, 0, card.at), path(&self.dir, 0, at)))?;
         let mut card = self.recent.remove(recent);
         card.at = at;
         self.insert(card);
@@ -200,7 +216,7 @@ impl Deck {
     pub fn pin(&mut self, recent: usize) -> io::Result<()> {
         let Some(card) = self.recent.get(recent) else { return Ok(()) };
         let slot = self.free_slot();
-        fs::rename(path(&self.dir, 0, card.at), path(&self.dir, slot, card.at))?;
+        self.chore(Chore::Rename(path(&self.dir, 0, card.at), path(&self.dir, slot, card.at)))?;
         let mut card = self.recent.remove(recent);
         card.slot = slot;
         self.pins.push(card);
@@ -216,8 +232,8 @@ impl Deck {
 
     pub fn unpin(&mut self, pin: usize, now: u64) -> io::Result<()> {
         let Some(card) = self.pins.get(pin) else { return Ok(()) };
-        let at = free(&self.dir, now);
-        fs::rename(path(&self.dir, card.slot, card.at), path(&self.dir, 0, at))?;
+        let at = self.free_time(now);
+        self.chore(Chore::Rename(path(&self.dir, card.slot, card.at), path(&self.dir, 0, at)))?;
         let mut card = self.pins.remove(pin);
         (card.slot, card.at) = (0, at);
         self.insert(card);
@@ -241,7 +257,7 @@ impl Deck {
 
     pub fn remove(&mut self, spot: Spot) -> io::Result<()> {
         let Some(path) = self.path(spot) else { return Ok(()) };
-        remove_file(&path)?;
+        self.chore(Chore::Remove(path))?;
         match spot {
             Spot::Pin(i) => self.pins.remove(i),
             Spot::Recent(i) => self.recent.remove(i),
@@ -262,10 +278,22 @@ impl Deck {
     }
 
     fn rename_pin(&mut self, pin: usize, slot: u32) -> io::Result<()> {
-        let card = &mut self.pins[pin];
-        fs::rename(path(&self.dir, card.slot, card.at), path(&self.dir, slot, card.at))?;
-        card.slot = slot;
+        let card = &self.pins[pin];
+        self.chore(Chore::Rename(path(&self.dir, card.slot, card.at), path(&self.dir, slot, card.at)))?;
+        self.pins[pin].slot = slot;
         Ok(())
+    }
+
+    /// The first time from `now` on that no recent card has.
+    fn free_time(&self, now: u64) -> u64 {
+        (now..).find(|at| self.recent.iter().all(|c| c.at != *at)).unwrap_or(now)
+    }
+
+    fn chore(&self, chore: Chore) -> io::Result<()> {
+        match &self.helper {
+            Some(helper) => Ok(helper(chore)),
+            None => chore.run(),
+        }
     }
 }
 
@@ -441,6 +469,42 @@ pub mod tests {
         d.adopt(card).unwrap();
         assert_eq!((slots(&d), lines(&d.recent)), (vec![(1, "from long ago")], vec!["newer"]));
         assert_eq!(slots(&open(&t)), slots(&d));
+    }
+
+    /// Everything the panel can do to a deck, without waiting for the disk once.
+    #[test]
+    fn with_a_helper_the_disk_can_catch_up_later() {
+        let t = Temp::new();
+        let mut d = open(&t);
+        for (text, at) in [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)] {
+            add(&mut d, &t, text, at);
+        }
+        let chores = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let list = chores.clone();
+        d.helper = Some(Box::new(move |chore| list.borrow_mut().push(chore)));
+        let before = (files(&t, "deck"), files(&t, "pins"));
+
+        d.pin(0).unwrap();
+        d.pin(0).unwrap();
+        d.swap(0, 1).unwrap();
+        d.touch(2, 50).unwrap();
+        d.unpin(0, 60).unwrap();
+        d.remove(Spot::Recent(2)).unwrap();
+        d.max_cards = 2;
+        d.touch(1, 70).unwrap();
+        assert_eq!((files(&t, "deck"), files(&t, "pins")), before, "somebody touched the disk");
+
+        chores.borrow().iter().for_each(|chore| chore.run().unwrap());
+        let again = open(&t);
+        assert_eq!((&again.pins, &again.recent), (&d.pins, &d.recent));
+        assert_eq!((slots(&d), lines(&d.recent)), (vec![(2, "e")], vec!["a", "d"]));
+    }
+
+    #[test]
+    fn removing_what_is_gone_already_is_fine() {
+        let t = Temp::new();
+        assert!(Chore::Remove(t.0.join("nothing")).run().is_ok());
+        assert!(Chore::Rename(t.0.join("nothing"), t.0.join("else")).run().is_err());
     }
 
     #[test]

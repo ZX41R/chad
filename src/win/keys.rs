@@ -26,17 +26,21 @@ pub struct Grab {
 }
 
 impl Grab {
-    pub fn new(hwnd: HWND, layout: HKL) -> Grab {
+    /// Nothing yet.
+    pub fn new(hwnd: HWND) -> Grab {
+        Grab { hwnd, keys: Vec::new() }
+    }
+
+    /// About 160 calls, which can take 10 ms on a PC that was idle.
+    pub fn take(&mut self, layout: HKL) {
         let repeats = |vk: u16| matches!(vk, VK_BACK | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT);
-        let mut keys = Vec::new();
         for (id, (mods, vk)) in (FIRST..).zip(wanted(layout)) {
             let mods = mods | if repeats(vk) || types(vk) { 0 } else { MOD_NOREPEAT };
             // one that is already taken by another program is simply not there
-            if unsafe { RegisterHotKey(hwnd, id, mods, vk as u32) } != 0 {
-                keys.push((id, vk));
+            if unsafe { RegisterHotKey(self.hwnd, id, mods, vk as u32) } != 0 {
+                self.keys.push((id, vk));
             }
         }
-        Grab { hwnd, keys }
     }
 
     /// Gives back everything but this key, which is still held down and would

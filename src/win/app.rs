@@ -81,10 +81,11 @@ struct Up {
 
 impl App {
     pub fn new(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<App> {
-        let deck = Deck::open(dir, vault.clone())?;
+        let mut deck = Deck::open(dir, vault.clone())?;
         deck.pins.iter().chain(&deck.recent).for_each(|card| clock_after(card.at));
         let hwnd = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
+        deck.helper = Some(clips.helper());
         let mut app = App { hwnd, deck, clips, caret: Caret::new(), win_v: false, up: None, held: None };
         app.take_win_v();
         Ok(app)
@@ -170,7 +171,8 @@ impl App {
     fn act(&mut self, act: Act, vk: Option<u16>) {
         let Some(up) = &mut self.up else { return };
         let mut keep = up.panel.selected().and_then(|spot| self.deck.get(spot)).map(|card| card.at);
-        let done = match act {
+        // the files follow later, and if they cannot there will be a note
+        let _ = match act {
             Act::Nothing => return,
             Act::Draw => return self.draw(),
             Act::Close => return self.close(vk),
@@ -187,9 +189,6 @@ impl App {
                 self.deck.clear()
             }
         };
-        if let Err(e) = done {
-            up.panel.note = Some(format!("the disk said no, error {}", e.raw_os_error().unwrap_or(0)));
-        }
         up.panel.refresh(&self.deck, keep);
         self.draw();
     }
@@ -198,10 +197,6 @@ impl App {
         self.close(None);
         self.held = None;
         let target = unsafe { GetForegroundWindow() };
-        let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut())) };
-        // before anything slow, or the next key goes to the wrong place
-        let grab = Grab::new(self.hwnd, layout);
-
         let (window, mut screen) = around(target);
         let covered = covers_us(target);
         let caret = if target.is_null() || covered { None } else { self.caret.find(target, window, screen.dpi) };
@@ -230,8 +225,8 @@ impl App {
         self.up = Some(Up {
             target,
             admin,
-            layout,
-            grab,
+            layout: unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut())) },
+            grab: Grab::new(self.hwnd),
             canvas: Canvas::new(w, h),
             size,
             panel,
@@ -250,8 +245,12 @@ impl App {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
             SetTimer(self.hwnd, TICK, 15, None);
         }
-        watch_mouse(self.hwnd, true);
         self.draw();
+        // after the panel is on the screen, nobody is that fast with the next key
+        if let Some(up) = &mut self.up {
+            up.grab.take(up.layout);
+        }
+        watch_mouse(self.hwnd, true);
     }
 
     fn close(&mut self, vk: Option<u16>) {
@@ -298,6 +297,11 @@ impl App {
                     Some(up) if up.inside_of == at => up.inside = inside,
                     _ => {}
                 },
+                News::Note(why) => {
+                    if let Some(up) = &mut self.up {
+                        up.panel.note = Some(why);
+                    }
+                }
                 News::Failed(why) => {
                     if self.up.is_none() {
                         self.show();
@@ -758,6 +762,7 @@ mod tests {
         let mut b = Bench::with(&["one", "two"]);
         b.win_v();
         b.key(VK_TAB);
+        b.wait(150);
         let deck = Deck::open(&b.temp.0, Arc::new(Toy)).unwrap();
         assert_eq!((deck.pins[0].head.line.as_str(), deck.recent[0].head.line.as_str()), ("two", "one"));
     }
