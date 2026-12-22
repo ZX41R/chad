@@ -10,12 +10,13 @@ use super::{
     wide,
 };
 use crate::{
-    deck::{Card, Chore, Vault, read_body, write},
+    deck::{Card, Chore, Vault, read_body, seal},
     image::{fit, scale},
     text::wrap,
     view::{Face, Inside, Size},
 };
 use std::{
+    io,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
@@ -42,6 +43,8 @@ pub enum Job {
 
 pub enum News {
     Card(Card),
+    /// The disk did not take that one, and why.
+    Lost(u64, String),
     Inside(u64, Inside),
     /// A paste did not work, and why.
     Failed(String),
@@ -120,6 +123,10 @@ impl Drop for Clips {
     }
 }
 
+fn refused(e: &io::Error) -> String {
+    format!("The disk said no, error {}", e.raw_os_error().unwrap_or(0))
+}
+
 fn named(hwnd: HWND) -> String {
     let name = if hwnd.is_null() { String::new() } else { program(hwnd) };
     if name.is_empty() { "Another program".into() } else { name }
@@ -174,9 +181,12 @@ impl Worker {
         self.waiting(Some(Instant::now()));
         let clip = self.board.read();
         self.waiting(None);
-        let card = clip.and_then(|(head, body)| write(&self.dir, &*self.vault, head, &body, clock()).ok());
-        if let Some(card) = card {
-            self.say(News::Card(card));
+        let Some((head, body)) = clip else { return };
+        let Ok(sealed) = seal(&self.dir, &*self.vault, head, &body, clock()) else { return };
+        // the disk can take its time, whoever opens the panel now wants to see it
+        self.say(News::Card(sealed.card.clone()));
+        if let Err(e) = sealed.save() {
+            self.say(News::Lost(sealed.card.at, refused(&e)));
         }
     }
 
@@ -193,7 +203,7 @@ impl Worker {
                     }
                 }
                 if let Err(e) = result {
-                    self.say(News::Note(format!("The disk said no, error {}", e.raw_os_error().unwrap_or(0))));
+                    self.say(News::Note(refused(&e)));
                 }
             }
             Job::Paste { path, plain, target, asked } => {

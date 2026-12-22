@@ -208,8 +208,8 @@ impl App {
     }
 
     fn act(&mut self, act: Act, vk: Option<u16>) {
+        let mut keep = self.selected();
         let Some(up) = &mut self.up else { return };
-        let mut keep = up.panel.selected().and_then(|spot| self.deck.get(spot)).map(|card| card.at);
         // the files follow later, and if they cannot there will be a note
         let _ = match act {
             Act::Nothing => return,
@@ -330,14 +330,28 @@ impl App {
         }
     }
 
+    /// By its time, the place can change.
+    fn selected(&self) -> Option<u64> {
+        let up = self.up.as_ref()?;
+        self.deck.get(up.panel.selected()?).map(|card| card.at)
+    }
+
     fn news(&mut self) {
         while let Ok(news) = self.clips.news.try_recv() {
             match news {
                 News::Card(card) => {
-                    let keep = self.up.as_ref().and_then(|up| self.deck.get(up.panel.selected()?)).map(|c| c.at);
+                    let keep = self.selected();
                     self.deck.insert(card);
                     if let Some(up) = &mut self.up {
                         up.panel.refresh(&self.deck, keep);
+                    }
+                }
+                News::Lost(at, why) => {
+                    let keep = self.selected();
+                    self.deck.forget(at);
+                    if let Some(up) = &mut self.up {
+                        up.panel.refresh(&self.deck, keep);
+                        up.panel.note = Some(why);
                     }
                 }
                 News::Inside(at, inside) => match &mut self.up {
@@ -752,6 +766,27 @@ mod tests {
     fn what_gets_copied_shows_up_on_top() {
         let b = Bench::with(&["one", "two"]);
         assert_eq!(b.lines(), ["two", "one"]);
+    }
+
+    /// A slow one can take a second, and by then the panel may be open.
+    #[test]
+    fn a_copy_shows_up_before_the_disk_has_it() {
+        let b = Bench::new();
+        fs::remove_dir_all(b.temp.0.join("deck")).unwrap();
+        b.copy("no room for this");
+        let news = b.app.clips.news.recv_timeout(Duration::from_secs(3));
+        assert!(matches!(&news, Ok(News::Card(card)) if card.head.line == "no room for this"));
+    }
+
+    #[test]
+    fn a_copy_the_disk_does_not_take_goes_away_again() {
+        let mut b = Bench::with(&["one"]);
+        b.app.show();
+        fs::remove_dir_all(b.temp.0.join("deck")).unwrap();
+        b.copy("no room for this");
+        b.until(|app| app.up.as_ref().unwrap().panel.note.is_some());
+        assert_eq!(b.lines(), ["one"]);
+        assert!(b.app.up.as_ref().unwrap().panel.note.as_ref().unwrap().starts_with("The disk said no"));
     }
 
     #[test]

@@ -83,15 +83,34 @@ pub fn put(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&part, path)
 }
 
-/// Seals a clip into its own file. Safe to call from another thread than the deck's.
+/// A card on its way to the disk.
+pub struct Sealed {
+    pub card: Card,
+    path: PathBuf,
+    file: Vec<u8>,
+}
+
+impl Sealed {
+    pub fn save(&self) -> io::Result<()> {
+        put(&self.path, &self.file)
+    }
+}
+
+/// Puts a clip into its own file.
 pub fn write(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Card> {
+    let sealed = seal(dir, vault, head, body, at)?;
+    sealed.save()?;
+    Ok(sealed.card)
+}
+
+/// Everything except the disk. Safe to call from another thread than the deck's.
+pub fn seal(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Sealed> {
     let lock = |plain: &[u8]| vault.lock(plain).ok_or(io::Error::other("could not seal the clip"));
     let (top, rest) = (lock(&head.to_bytes())?, lock(&body.to_bytes())?);
     let file = [MAGIC, &(top.len() as u32).to_le_bytes()[..], &top, &rest].concat();
 
     let at = free(dir, at);
-    put(&path(dir, 0, at), &file)?;
-    Ok(Card { head, at, slot: 0, bytes: file.len() as u64 })
+    Ok(Sealed { card: Card { head, at, slot: 0, bytes: file.len() as u64 }, path: path(dir, 0, at), file })
 }
 
 fn path(dir: &Path, slot: u32, at: u64) -> PathBuf {
@@ -211,6 +230,12 @@ impl Deck {
                 self.recent.pop();
             }
         }
+    }
+
+    /// For one that never made it to the disk.
+    pub fn forget(&mut self, at: u64) {
+        self.recent.retain(|c| c.at != at);
+        self.pins.retain(|c| c.at != at);
     }
 
     pub fn touch(&mut self, recent: usize, now: u64) -> io::Result<()> {
