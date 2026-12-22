@@ -5,7 +5,7 @@
   <img src="light.png" width="400" alt="A menu with four pins on F1 to F4 and nine recent clips on 1 to 9. Each has the icon of the program it came from, one of them is a picture.">
 </picture>
 
-Clipboard history for Windows. It takes Win+V away from the one Microsoft ships. One exe, about 420 KB. No installer, no tray icon, no settings.
+Clipboard history for Windows. It takes Win+V away from the one Microsoft ships. One exe, about 440 KB. No installer, no tray icon, no settings.
 
 I wrote it because theirs hangs on me, and it got worse the more I pinned.
 
