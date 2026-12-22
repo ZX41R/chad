@@ -265,11 +265,17 @@ pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
     }
     if !takeover::pins(pinned).is_empty() {
         let (copy, new) = (home.join("windows-pins"), home.join("windows-pins.new"));
+        // what a move that stopped halfway may have left
+        let _ = fs::remove_dir_all(&new);
         copy_folder(pinned, &new)?;
-        if copy.exists() {
-            fs::rename(&copy, home.join(format!("windows-pins-{}", now())))?;
+        if same(&copy, &new) {
+            fs::remove_dir_all(&new)?;
+        } else {
+            if copy.exists() {
+                fs::rename(&copy, home.join(format!("windows-pins-{}", now())))?;
+            }
+            fs::rename(&new, &copy)?;
         }
-        fs::rename(&new, &copy)?;
     }
 
     let vault = safe(home)?;
@@ -298,6 +304,27 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether two folders hold the same files with the same content.
+fn same(a: &Path, b: &Path) -> bool {
+    let list = |dir: &Path| {
+        let (mut files, mut left) = (Vec::new(), vec![PathBuf::new()]);
+        while let Some(part) = left.pop() {
+            for entry in fs::read_dir(dir.join(&part)).ok()?.flatten() {
+                let name = part.join(entry.file_name());
+                if entry.file_type().ok()?.is_dir() {
+                    left.push(name);
+                } else {
+                    let content = fs::read(dir.join(&name)).ok()?;
+                    files.push((name, content));
+                }
+            }
+        }
+        files.sort();
+        Some(files)
+    };
+    matches!((list(a), list(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Gives Windows its pins back if it lost them in the meantime.
@@ -462,6 +489,21 @@ mod tests {
         assert_eq!(pins(&t.0), ["two", "one"]);
         assert_eq!(fs::read(t.0.join("chad.exe")).unwrap(), b"MZ program");
         assert!(t.0.join("windows-pins").join("{6E5060FA-167B-439D-8DA4-DD51A7D9D3A9}").exists());
+    }
+
+    /// Every new attempt left another copy behind.
+    #[test]
+    fn moving_in_again_keeps_one_copy_of_the_same_windows_pins() {
+        let (w, t) = (Temp::new(), Temp::new());
+        let (exe, root) = windows(&w, false);
+        let copies = || fs::read_dir(&t.0).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("windows-pins")).count();
+        move_in(&t.0, &exe, &root).unwrap();
+        move_in(&t.0, &exe, &root).unwrap();
+        assert_eq!(copies(), 1);
+        // pins that have changed since are another matter, the copy from before stays
+        fs::write(root.join("{6E5060FA-167B-439D-8DA4-DD51A7D9D3A9}").join(ID[0]).join(TEXT), protect(&units("changed"))).unwrap();
+        move_in(&t.0, &exe, &root).unwrap();
+        assert_eq!(copies(), 2);
     }
 
     #[test]
