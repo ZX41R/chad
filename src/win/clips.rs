@@ -156,15 +156,15 @@ impl Worker {
         }
         unsafe {
             AddClipboardFormatListener(self.hwnd);
-            // something may be on it already
-            SetTimer(self.hwnd, SETTLED, SETTLE, None);
+            // something may be on it already, for who knows how long
+            self.copied(null_mut());
             let mut msg = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 match msg.message {
                     WM_CLIPBOARDUPDATE => _ = SetTimer(self.hwnd, SETTLED, SETTLE, None),
                     WM_TIMER => {
                         KillTimer(self.hwnd, SETTLED);
-                        self.copied();
+                        self.copied(GetForegroundWindow());
                     }
                     JOB => jobs.try_iter().for_each(|job| self.work(job)),
                     QUIT => break,
@@ -185,9 +185,9 @@ impl Worker {
         }
     }
 
-    fn copied(&self) {
+    fn copied(&self, front: HWND) {
         self.waiting(Some(Instant::now()));
-        let clip = self.board.read();
+        let clip = self.board.read(front);
         self.waiting(None);
         let Some((head, body)) = clip else { return };
         self.say(match write_soon(&self.dir, &*self.vault, head, &body, clock()) {

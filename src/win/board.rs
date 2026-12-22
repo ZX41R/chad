@@ -13,7 +13,7 @@ use std::{thread::sleep, time::Duration};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND},
     System::{DataExchange::*, Memory::*},
-    UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::GetForegroundWindow},
+    UI::HiDpi::GetDpiForSystem,
 };
 
 const BITMAP: u32 = 2;
@@ -112,12 +112,13 @@ impl Board {
     }
 
     /// What is on the clipboard now. Nothing if it is private, ours or not worth keeping.
-    pub fn read(&self) -> Option<(Head, Body)> {
+    /// When nobody owns up to it, it came from the window in `front`.
+    pub fn read(&self, front: HWND) -> Option<(Head, Body)> {
         let (from, raw) = {
             let open = Open::new(self.hwnd, 12)?;
             let raw = self.collect(&open)?;
             let owner = unsafe { GetClipboardOwner() };
-            (self.sources.of(if owner.is_null() { unsafe { GetForegroundWindow() } } else { owner }), raw)
+            (self.sources.of(if owner.is_null() { front } else { owner }), raw)
         };
         // the clipboard is closed again, the slow part keeps nobody waiting
         self.build(raw, from)
@@ -248,6 +249,7 @@ mod tests {
     use super::*;
     use crate::{clip::{Format, Kind}, dib::tests::dib, win::wide};
     use crate::win::private::Private;
+    use std::ptr::null_mut;
 
     const TEXT: u32 = 13;
 
@@ -294,6 +296,21 @@ mod tests {
         let p = Private::new();
         p.copy(&[(TEXT, &[b'a', 0, 0x3d, 0xd8, b'b', 0, 0, 0])]);
         assert_eq!(p.read().unwrap().0.line, "a\u{fffd}b");
+    }
+
+    /// Some programs copy in nobody's name, and some are gone by the time chad looks.
+    #[test]
+    fn a_clip_nobody_owns_came_from_the_window_in_front() {
+        let p = Private::new();
+        p.copy_and_leave(&[(TEXT, &utf16("orphan"))]);
+        let from = |front| Board::new(p.hwnd).read(front).unwrap().0.from;
+        let us = Sources::new(16).of(p.hwnd).name;
+        assert!(!us.is_empty());
+        assert_eq!(from(p.hwnd), us);
+        assert_eq!(from(null_mut()), "");
+        // an owner knows better than the window in front
+        p.copy(&[(TEXT, &utf16("owned"))]);
+        assert_eq!(from(null_mut()), us);
     }
 
     /// Password managers mark what they copy. All three ways have to be respected.

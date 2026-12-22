@@ -32,14 +32,30 @@ impl Private {
             let window = || CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
             let p = Private { hwnd: window(), other: window(), _lock: lock };
             assert!(!p.hwnd.is_null() && !p.other.is_null());
+            // the test before may have left something
+            p.copy(&[]);
             p
         }
     }
 
     /// Copies like some other program would.
     pub fn copy(&self, formats: &[(u32, &[u8])]) {
+        Private::copy_as(self.other, formats);
+    }
+
+    /// And like one that has been closed since.
+    pub fn copy_and_leave(&self, formats: &[(u32, &[u8])]) {
         unsafe {
-            assert!(OpenClipboard(self.other) != 0);
+            let window = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null());
+            Private::copy_as(window, formats);
+            DestroyWindow(window);
+            assert!(GetClipboardOwner().is_null());
+        }
+    }
+
+    fn copy_as(owner: HWND, formats: &[(u32, &[u8])]) {
+        unsafe {
+            assert!(OpenClipboard(owner) != 0);
             EmptyClipboard();
             for (format, data) in formats {
                 let h = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
@@ -66,7 +82,7 @@ impl Private {
     }
 
     pub fn read(&self) -> Option<(Head, Body)> {
-        Board::new(self.hwnd).read()
+        Board::new(self.hwnd).read(null_mut())
     }
 }
 
