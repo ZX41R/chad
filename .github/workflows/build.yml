@@ -1,7 +1,7 @@
 name: build
 on: [push, pull_request]
 permissions:
-  contents: read
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
@@ -13,3 +13,8 @@ jobs:
         with:
           name: chad
           path: target/release/chad.exe
+      # a version tag becomes a release
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create ${{ github.ref_name }} target/release/chad.exe --title ${{ github.ref_name }} --notes "Download chad.exe and run it."
+        env:
+          GH_TOKEN: ${{ github.token }}

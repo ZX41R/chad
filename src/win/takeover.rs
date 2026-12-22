@@ -222,7 +222,11 @@ pub fn restart_explorer(between: impl Fn()) -> bool {
 
         let (mut session, mut key) = (0, [0u16; CCH_RM_SESSION_KEY as usize + 1]);
         if RmStartSession(&mut session, 0, key.as_mut_ptr()) == 0 {
-            if RmRegisterResources(session, 0, null(), 1, &shell, 0, null()) == 0 && RmShutdown(session, 0, None) == 0 {
+            RmRegisterResources(session, 0, null(), 1, &shell, 0, null());
+            // it looks for what to shut down when asked for the list
+            let (mut needed, mut listed, mut reasons) = (0, 0, 0);
+            RmGetList(session, &mut needed, &mut listed, null_mut(), &mut reasons);
+            if needed > 0 && RmShutdown(session, 0, None) == 0 {
                 WaitForSingleObject(process, 10_000);
                 between();
                 RmRestart(session, 0, None);
