@@ -123,6 +123,11 @@ impl Drop for Clips {
     }
 }
 
+/// Whether a window of this class shows a folder: File Explorer, or the desktop.
+fn folder(class: &str) -> bool {
+    ["CabinetWClass", "ExploreWClass", "Progman", "WorkerW"].contains(&class)
+}
+
 fn refused(e: &io::Error) -> String {
     e.raw_os_error().map_or(e.to_string(), |code| format!("The disk said no, error {code}"))
 }
@@ -228,7 +233,7 @@ impl Worker {
                 if asked.elapsed() > LATE {
                     return;
                 }
-                if !self.board.write(body, plain) {
+                if !self.board.write(body, plain, target != 0 && folder(&super::class_of(target as HWND))) {
                     let who = named(unsafe { GetOpenClipboardWindow() });
                     return self.say(News::Failed(format!("{who} is holding the clipboard")));
                 }
@@ -254,5 +259,16 @@ impl Worker {
             }
             None => Inside::Lines(vec!["No preview for this kind of picture".into()]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_is_a_window_of_file_explorer_or_the_desktop() {
+        assert!(["CabinetWClass", "ExploreWClass", "Progman", "WorkerW"].iter().all(|class| folder(class)));
+        assert!(!folder("Notepad") && !folder("Chrome_WidgetWin_1") && !folder(""));
     }
 }

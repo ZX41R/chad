@@ -276,8 +276,9 @@ impl Board {
     }
 
     /// False when another program would not let go of the clipboard. A picture goes on
-    /// as promises, or with `plain` as a file.
-    pub fn write(&self, body: Body, plain: bool) -> bool {
+    /// as promises. With `plain` it goes as a file, and so it does into a `folder`, where
+    /// nothing but files can be pasted.
+    pub fn write(&self, body: Body, plain: bool, folder: bool) -> bool {
         let text = body.get(&Format::Number(TEXT));
         let list = body.get(&Format::Number(FILES)).and_then(paths);
         let only = match (plain, text, &list) {
@@ -288,7 +289,7 @@ impl Board {
         let shapes = self.shapes(&body);
         let picture = text.is_none() && list.is_none() && shapes.iter().any(|(_, stored)| body.get(stored).is_some());
         // written before the clipboard is touched, it can take a moment
-        let file = match picture && plain {
+        let file = match picture && (plain || folder) {
             true => match as_file(&body, &std::env::temp_dir().join("chad")) {
                 Some(file) => Some(file),
                 None => return false,
@@ -655,7 +656,7 @@ mod tests {
     fn a_pasted_picture_is_there_in_every_shape_a_program_may_want() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        assert!(board.write(picture(), false));
+        assert!(board.write(picture(), false, false));
         assert!(p.paste(name("PNG")).unwrap().starts_with(&png()));
         assert!(p.paste(DIB_V5).unwrap().starts_with(&crate::dib::with_alpha(2, 1, &TWO)));
         assert!(p.paste(DIB).unwrap().starts_with(&crate::dib::plain(2, 1, &TWO)));
@@ -690,7 +691,7 @@ mod tests {
     fn the_oldest_way_of_asking_gets_the_picture_on_white() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        board.write(picture(), false);
+        board.write(picture(), false, false);
         assert_eq!((handle_pixel(&p, 0), handle_pixel(&p, 1)), (Some([255, 0, 0]), Some([127, 255, 127])));
     }
 
@@ -700,7 +701,7 @@ mod tests {
     fn the_shapes_come_in_an_order_that_suits_old_programs() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        board.write(picture(), false);
+        board.write(picture(), false, false);
         let mut offered = Vec::new();
         unsafe {
             Private::open(p.hwnd);
@@ -720,7 +721,7 @@ mod tests {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
         let bitmap = crate::dib::with_alpha(2, 1, &TWO);
-        assert!(board.write(Body(vec![(Format::Number(DIB_V5), bitmap.clone())]), false));
+        assert!(board.write(Body(vec![(Format::Number(DIB_V5), bitmap.clone())]), false, false));
         assert_eq!(crate::win::decode::pixels(&p.paste(name("PNG")).unwrap()), Some((2, 1, TWO.to_vec())));
         assert!(p.paste(DIB_V5).unwrap().starts_with(&bitmap));
         assert!(p.paste(DIB).unwrap().starts_with(&crate::dib::plain(2, 1, &TWO)));
@@ -734,7 +735,7 @@ mod tests {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
         let bitmap = crate::dib::plain(2, 1, &[1, 2, 3, 255, 4, 5, 6, 255]);
-        assert!(board.write(Body(vec![(Format::Number(DIB), bitmap.clone())]), false));
+        assert!(board.write(Body(vec![(Format::Number(DIB), bitmap.clone())]), false, false));
         assert_eq!(p.paste(name("PNG")), None);
         assert!(p.paste(DIB).unwrap().starts_with(&bitmap));
         // the long kind Windows makes from it by itself
@@ -747,7 +748,7 @@ mod tests {
     fn nothing_is_made_before_somebody_asks_for_it() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        board.write(picture(), false);
+        board.write(picture(), false, false);
         assert_eq!(board.made(), 0);
         p.paste(DIB);
         assert_eq!(board.made(), 1);
@@ -760,7 +761,7 @@ mod tests {
     fn a_new_copy_ends_the_promises() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        board.write(picture(), false);
+        board.write(picture(), false, false);
         assert!(board.promises());
         p.copy(&[(TEXT, &utf16("something else"))]);
         assert!(!board.promises());
@@ -771,7 +772,7 @@ mod tests {
     fn what_was_promised_is_still_there_when_chad_is_gone() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        board.write(picture(), false);
+        board.write(picture(), false, false);
         unsafe { SendMessageW(p.hwnd, WM_RENDERALLFORMATS, 0, 0) };
         drop(board);
         assert!(p.paste(DIB_V5).is_some() && p.paste(DIB).is_some() && p.paste(name("PNG")).is_some());
@@ -783,7 +784,7 @@ mod tests {
     fn a_promise_is_kept_while_the_owner_waits_for_the_clipboard() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        board.write(picture(), false);
+        board.write(picture(), false, false);
         let (desktop, png, (opened, ready)) = (crate::win::private::desktop(), name("PNG"), std::sync::mpsc::channel());
         let other = std::thread::spawn(move || unsafe {
             crate::win::private::enter(desktop);
@@ -818,11 +819,30 @@ mod tests {
         assert!(!old.exists() && new.exists());
     }
 
+    /// File Explorer takes files from the clipboard and nothing else.
+    #[test]
+    fn a_picture_pasted_into_a_folder_goes_as_a_file_without_being_asked() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        assert!(board.write(picture(), false, true));
+        let list = paths(&p.paste(FILES).unwrap()).unwrap();
+        assert!(list.len() == 1 && list[0].ends_with(".png"), "{list:?}");
+        std::fs::remove_file(&list[0]).unwrap();
+    }
+
+    #[test]
+    fn copied_files_go_into_a_folder_as_the_files_they_are() {
+        let p = Private::new();
+        let body = Body(vec![(Format::Number(FILES), drop_list(&["C:\\a.txt"]))]);
+        assert!(Board::new(p.hwnd).write(body, false, true));
+        assert_eq!(paths(&p.paste(FILES).unwrap()).unwrap(), ["C:\\a.txt"]);
+    }
+
     #[test]
     fn a_picture_pasted_the_plain_way_goes_out_as_a_file() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        assert!(board.write(picture(), true));
+        assert!(board.write(picture(), true, false));
         let list = paths(&p.paste(FILES).unwrap()).unwrap();
         assert!(list.len() == 1 && list[0].ends_with(".png"), "{list:?}");
         assert_eq!(crate::win::decode::pixels(&std::fs::read(&list[0]).unwrap()), Some((2, 1, TWO.to_vec())));
@@ -849,7 +869,7 @@ mod tests {
         let p = Private::new();
         p.copy(&[(TEXT, &utf16("again"))]);
         let (_, body) = p.read().unwrap();
-        assert!(Board::new(p.hwnd).write(body.clone(), false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false, false));
         assert!(p.read().is_none());
     }
 
@@ -858,10 +878,10 @@ mod tests {
         let p = Private::new();
         let html = b"Version:0.9\r\n<i>x</i>\0".to_vec();
         let body = Body(vec![(Format::Number(TEXT), utf16("x")), (Format::Name("HTML Format".into()), html.clone())]);
-        assert!(Board::new(p.hwnd).write(body.clone(), false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false, false));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("x")));
         assert!(p.paste(name("HTML Format")).unwrap().starts_with(&html));
-        assert!(Board::new(p.hwnd).write(body.clone(), true));
+        assert!(Board::new(p.hwnd).write(body.clone(), true, false));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("x")));
         assert_eq!(p.paste(name("HTML Format")), None);
     }
@@ -878,7 +898,7 @@ mod tests {
         assert_eq!(thumb.w, thumb.h * 2);
         assert_eq!((thumb.px[0], thumb.px[thumb.w as usize - 1]), (0xffff_ffff, 0xff00_0000));
         assert_eq!(body.0.len(), 1);
-        assert!(Board::new(p.hwnd).write(body.clone(), false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false, false));
         assert!(p.paste(8).unwrap().starts_with(&bitmap));
     }
 
@@ -898,9 +918,9 @@ mod tests {
         p.copy(&[(15, &list)]);
         let (head, body) = p.read().unwrap();
         assert_eq!((head.kind, head.lines, head.line.as_str()), (Kind::Files, 2, "2 files: one.txt, \u{645}.txt"));
-        assert!(Board::new(p.hwnd).write(body.clone(), false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false, false));
         assert!(p.paste(15).unwrap().starts_with(&list));
-        assert!(Board::new(p.hwnd).write(body.clone(), true));
+        assert!(Board::new(p.hwnd).write(body.clone(), true, false));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("C:\\a\\one.txt\r\nC:\\a\\\u{645}.txt")));
     }
 
