@@ -528,6 +528,11 @@ unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
+        // asked to close, by taskkill or an installer
+        WM_DESTROY | WM_ENDSESSION if msg == WM_DESTROY || w != 0 => {
+            unsafe { PostQuitMessage(0) };
+            0
+        }
         _ => unsafe {
             // a new Explorer, so Win+V may be free now
             if msg == *TASKBAR.get_or_init(|| RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())) {
@@ -739,6 +744,19 @@ mod tests {
         b.key(VK_TAB);
         let deck = Deck::open(&b.temp.0, Arc::new(Toy)).unwrap();
         assert_eq!((deck.pins[0].head.line.as_str(), deck.recent[0].head.line.as_str()), ("two", "one"));
+    }
+
+    #[test]
+    fn asking_it_to_close_ends_the_program() {
+        for (message, w) in [(WM_CLOSE, 0), (WM_ENDSESSION, 1)] {
+            let b = Bench::new();
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                SendMessageW(b.app.hwnd, message, w, 0);
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 && msg.message != WM_QUIT {}
+            }
+            assert_eq!(msg.message, WM_QUIT);
+        }
     }
 
     #[test]
