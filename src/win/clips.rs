@@ -10,7 +10,7 @@ use super::{
     wide,
 };
 use crate::{
-    deck::{Card, Chore, Vault, read_body, seal},
+    deck::{Card, Chore, Vault, read, read_body, seal},
     image::{fit, scale},
     text::wrap,
     view::{Face, Inside, Size},
@@ -42,6 +42,8 @@ pub enum Job {
 }
 
 pub enum News {
+    /// Everything that is on the disk. Comes once, before all others.
+    Deck(Vec<Card>),
     Card(Card),
     /// The disk did not take that one, and why.
     Lost(u64, String),
@@ -146,6 +148,14 @@ struct Worker {
 
 impl Worker {
     fn run(self, jobs: &Receiver<Job>) {
+        // the panel is up and running by now
+        match read(&self.dir, &*self.vault) {
+            Ok(cards) => self.say(News::Deck(cards)),
+            Err(e) => {
+                self.say(News::Deck(Vec::new()));
+                self.say(News::Note(refused(&e)));
+            }
+        }
         unsafe {
             AddClipboardFormatListener(self.hwnd);
             // something may be on it already

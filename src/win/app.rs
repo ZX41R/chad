@@ -55,6 +55,8 @@ pub struct App {
     round: bool,
     /// Whether Win+V is ours.
     win_v: bool,
+    /// The cards are still on their way from the disk.
+    loading: bool,
     /// While the panel is up.
     up: Option<Up>,
     /// The key that closed it, until it is let go.
@@ -121,12 +123,11 @@ impl Anchor {
 
 impl App {
     pub fn new(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<App> {
-        let mut deck = Deck::open(dir, vault.clone())?;
-        deck.pins.iter().chain(&deck.recent).for_each(|card| clock_after(card.at));
+        let mut deck = Deck::new(dir, vault.clone())?;
         let (hwnd, round) = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
         deck.helper = Some(clips.helper());
-        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, round, win_v: false, up: None, held: None };
+        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, round, win_v: false, loading: true, up: None, held: None };
         app.take_win_v();
         Ok(app)
     }
@@ -334,6 +335,15 @@ impl App {
     fn news(&mut self) {
         while let Ok(news) = self.clips.news.try_recv() {
             match news {
+                News::Deck(cards) => {
+                    cards.iter().for_each(|card| clock_after(card.at));
+                    // the only thing that can fail is sorting out two pins in one slot
+                    let _ = self.deck.fill(cards);
+                    self.loading = false;
+                    if let Some(up) = &mut self.up {
+                        up.panel.refresh(&self.deck, None);
+                    }
+                }
                 News::Card(card) => {
                     let keep = self.selected();
                     self.deck.insert(card);
@@ -426,6 +436,7 @@ impl App {
             now: now(),
             ruler: &ruler,
             frame: !self.round,
+            loading: self.loading,
         };
         up.ink.draw(&view.draw(&up.page), fonts);
         unsafe {
@@ -654,7 +665,7 @@ unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
 mod tests {
     use super::*;
     use crate::{
-        deck::{Spot, tests::{Temp, Toy}},
+        deck::{Spot, tests::{Temp, Toy, add}},
         win::{keys::WIN_V, private::Private},
     };
     use std::{fs, thread::sleep};
@@ -668,7 +679,14 @@ mod tests {
 
     impl Bench {
         fn new() -> Bench {
-            let (board, temp) = (Private::new(), Temp::new());
+            let mut b = Bench::on(Temp::new());
+            b.until(|app| !app.loading);
+            b
+        }
+
+        /// With whatever is in that folder already, and before it has read any of it.
+        fn on(temp: Temp) -> Bench {
+            let board = Private::new();
             Bench { app: App::new(&temp.0, Arc::new(Toy)).unwrap(), temp, board }
         }
 
@@ -761,6 +779,24 @@ mod tests {
         b.win_v();
         b.key(VK_ESCAPE);
         assert!(!b.visible() && b.app.up.is_none());
+    }
+
+    /// Reading 500 cards from a cold hard disk takes seconds.
+    #[test]
+    fn the_panel_opens_before_the_cards_are_there() {
+        let temp = Temp::new();
+        let mut deck = crate::deck::tests::open(&temp);
+        for (i, text) in ["pinned", "old", "new"].iter().enumerate() {
+            add(&mut deck, &temp, text, i as u64 + 1);
+            if i == 0 {
+                deck.pin(0).unwrap();
+            }
+        }
+        let mut b = Bench::on(temp);
+        b.win_v();
+        assert!(b.visible() && b.app.loading && b.selected().is_none());
+        b.until(|app| !app.loading);
+        assert_eq!((b.lines(), b.app.deck.pins.len(), b.selected()), (vec!["new", "old"], 1, Some(Spot::Recent(0))));
     }
 
     #[test]

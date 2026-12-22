@@ -116,6 +116,8 @@ pub struct View<'a> {
     pub ruler: &'a Ruler<'a>,
     /// Windows 10 does not draw a line around it, 11 does.
     pub frame: bool,
+    /// The cards are not there yet.
+    pub loading: bool,
 }
 
 impl Size {
@@ -319,7 +321,11 @@ impl<'a> View<'a> {
             }
         }
         if page.rows.is_empty() {
-            let words = if self.panel.search.is_some() { "Nothing found" } else { "Nothing here yet. Copy something." };
+            let words = match self.panel.search {
+                _ if self.loading => "Reading your clips",
+                Some(_) => "Nothing found",
+                None => "Nothing here yet. Copy something.",
+            };
             let at = Rect { left: size.side(), top: size.edge(), right: size.w - size.side(), bottom: page.h - size.foot() };
             out.push(text(at, Face::Text, theme.dim, Side::Middle, words));
         } else if self.panel.look {
@@ -543,7 +549,7 @@ mod tests {
     }
 
     fn view<'a>(deck: &'a Deck, panel: &'a Panel, size: &'a Size, inside: &'a Inside) -> View<'a> {
-        View { deck, panel, size, theme: &DARK, inside, hot: None, now: 10 * MIN, ruler: &six, frame: true }
+        View { deck, panel, size, theme: &DARK, inside, hot: None, now: 10 * MIN, ruler: &six, frame: true, loading: false }
     }
 
     /// The whole thing the way the app does it.
@@ -876,6 +882,10 @@ mod tests {
         let mut d = open(&t);
         let s = Size::new(96);
         shot(&d, &mut Panel::open(&d), &s, 640, &Inside::Loading, |_, items| _ = text(items, "Nothing here yet. Copy something."));
+        // right after the start it does not know yet
+        let (p, page) = (Panel::open(&d), page(&mut Panel::open(&d), &d, &s, 135, &six));
+        let items = View { loading: true, ..view(&d, &p, &s, &Inside::Loading) }.draw(&page);
+        assert_eq!(text(&items, "Reading your clips").1, DARK.dim);
         add(&mut d, &t, "one", 1);
         let mut p = Panel::open(&d);
         p.key(Key::Char('x', 'x'), &d);

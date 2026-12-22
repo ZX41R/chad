@@ -153,44 +153,57 @@ fn read_head(path: &Path, vault: &dyn Vault) -> Option<(Head, u64)> {
     Some((Head::from_bytes(&vault.unlock(&top)?)?, file.metadata().ok()?.len()))
 }
 
+/// All cards on the disk, in no order. Takes seconds when the disk is cold. Files that
+/// cannot be read are skipped and left where they are.
+pub fn read(dir: &Path, vault: &dyn Vault) -> io::Result<Vec<Card>> {
+    let mut cards = Vec::new();
+    for sub in ["deck", "pins"] {
+        for entry in fs::read_dir(dir.join(sub))?.flatten() {
+            let (file, name) = (entry.path(), entry.file_name());
+            let Some(name) = name.to_str() else { continue };
+            if name.ends_with(".part") {
+                let _ = fs::remove_file(&file);
+            }
+            let Some((slot, at)) = name.strip_suffix(".card").and_then(|n| parse(n, sub == "pins")) else { continue };
+            let Some((head, bytes)) = read_head(&file, vault) else { continue };
+            cards.push(Card { head, at, slot, bytes });
+        }
+    }
+    Ok(cards)
+}
+
 impl Deck {
-    /// Files that cannot be read are skipped and left where they are.
-    pub fn open(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<Deck> {
-        let mut deck = Deck {
-            pins: Vec::new(),
-            recent: Vec::new(),
-            max_cards: 500,
-            max_bytes: 128 << 20,
-            helper: None,
-            dir: dir.into(),
-            vault,
-        };
+    /// Empty until somebody calls `fill`.
+    pub fn new(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<Deck> {
         for sub in ["deck", "pins"] {
             fs::create_dir_all(dir.join(sub))?;
-            for entry in fs::read_dir(dir.join(sub))?.flatten() {
-                let (file, name) = (entry.path(), entry.file_name());
-                let Some(name) = name.to_str() else { continue };
-                if name.ends_with(".part") {
-                    let _ = fs::remove_file(&file);
-                }
-                let Some((slot, at)) = name.strip_suffix(".card").and_then(|n| parse(n, sub == "pins")) else { continue };
-                let Some((mut head, bytes)) = read_head(&file, &*deck.vault) else { continue };
-                deck.share_icon(&mut head);
-                let list = if slot == 0 { &mut deck.recent } else { &mut deck.pins };
-                list.push(Card { head, at, slot, bytes });
-            }
         }
-        deck.recent.sort_unstable_by_key(order);
-        deck.pins.sort_unstable_by_key(order);
-        // a crash in the middle of a swap leaves two in one slot
-        for i in 1..deck.pins.len() {
-            if deck.pins[i].slot == deck.pins[i - 1].slot {
-                let slot = deck.free_slot();
-                deck.rename_pin(i, slot)?;
-            }
-        }
-        deck.pins.sort_unstable_by_key(order);
+        Ok(Deck { pins: Vec::new(), recent: Vec::new(), max_cards: 500, max_bytes: 128 << 20, helper: None, dir: dir.into(), vault })
+    }
+
+    pub fn open(dir: &Path, vault: Arc<dyn Vault>) -> io::Result<Deck> {
+        let mut deck = Deck::new(dir, vault)?;
+        deck.fill(read(dir, &*deck.vault)?)?;
         Ok(deck)
+    }
+
+    /// Puts in what `read` found.
+    pub fn fill(&mut self, cards: Vec<Card>) -> io::Result<()> {
+        for mut card in cards {
+            self.share_icon(&mut card.head);
+            if card.slot == 0 { &mut self.recent } else { &mut self.pins }.push(card);
+        }
+        self.recent.sort_unstable_by_key(order);
+        self.pins.sort_unstable_by_key(order);
+        // a crash in the middle of a swap leaves two in one slot
+        for i in 1..self.pins.len() {
+            if self.pins[i].slot == self.pins[i - 1].slot {
+                let slot = self.free_slot();
+                self.rename_pin(i, slot)?;
+            }
+        }
+        self.pins.sort_unstable_by_key(order);
+        Ok(())
     }
 
     pub fn get(&self, spot: Spot) -> Option<&Card> {
@@ -423,6 +436,24 @@ pub mod tests {
 
     fn files(t: &Temp, sub: &str) -> usize {
         fs::read_dir(t.0.join(sub)).unwrap().count()
+    }
+
+    /// Reading them can take seconds when the disk is cold, so it happens on another thread.
+    #[test]
+    fn the_cards_can_come_later() {
+        let t = Temp::new();
+        let mut d = open(&t);
+        for i in 1..=4 {
+            add(&mut d, &t, &format!("{i}"), i);
+        }
+        d.pin(0).unwrap();
+        d.pin(1).unwrap();
+        let mut later = Deck::new(&t.0, Arc::new(Toy)).unwrap();
+        assert!(later.pins.is_empty() && later.recent.is_empty());
+        let mut cards = read(&t.0, &Toy).unwrap();
+        cards.reverse();
+        later.fill(cards).unwrap();
+        assert_eq!((&later.pins, &later.recent), (&d.pins, &d.recent));
     }
 
     #[test]

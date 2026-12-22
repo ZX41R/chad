@@ -79,8 +79,13 @@ impl Panel {
     pub fn open(deck: &Deck) -> Panel {
         let mut panel = Panel { page: 5, ..Panel::default() };
         panel.list(deck);
-        panel.sel = if panel.recent.is_empty() { 0 } else { panel.pins.len() };
+        panel.sel = panel.start();
         panel
+    }
+
+    /// The newest clip, or the first pin if there is nothing else.
+    fn start(&self) -> usize {
+        if self.recent.is_empty() { 0 } else { self.pins.len() }
     }
 
     pub fn selected(&self) -> Option<Spot> {
@@ -205,13 +210,15 @@ impl Panel {
 
     /// Call when the deck changed. `keep` is the card that should stay selected.
     pub fn refresh(&mut self, deck: &Deck, keep: Option<u64>) {
+        let empty = self.count() == 0;
         self.list(deck);
         let at = |spot: Spot| deck.get(spot).map(|c| c.at);
         let place = keep.and_then(|keep| {
             let pins = self.pins.iter().map(|i| Spot::Pin(*i));
             pins.chain(self.recent.iter().map(|i| Spot::Recent(*i))).position(|spot| at(spot) == Some(keep))
         });
-        self.sel = place.unwrap_or(self.sel).min(self.count().saturating_sub(1));
+        let other = if empty { self.start() } else { self.sel };
+        self.sel = place.unwrap_or(other).min(self.count().saturating_sub(1));
     }
 
     fn count(&self) -> usize {
@@ -550,6 +557,19 @@ mod tests {
         p.key(Key::Up, &d);
         assert_eq!(p.key(Key::ShiftUp, &d), Act::Swap(1, 0));
         assert_eq!(p.key(Key::ShiftDown, &d), Act::Nothing);
+    }
+
+    /// The cards come in from the disk a moment after the start.
+    #[test]
+    fn an_empty_panel_that_fills_up_starts_where_a_new_one_would() {
+        let (a, b) = (Temp::new(), Temp::new());
+        let mut p = Panel::open(&open(&a));
+        let mut d = open(&b);
+        add(&mut d, &b, "pinned", 1);
+        d.pin(0).unwrap();
+        add(&mut d, &b, "recent", 2);
+        p.refresh(&d, None);
+        assert_eq!(p.selected(), Some(Spot::Recent(0)));
     }
 
     #[test]
