@@ -59,9 +59,47 @@ impl<'a> Dib<'a> {
     /// Alpha, red, green, blue. Row 0 is the top one, and what is transparent is on white.
     pub fn color(&self, x: u32, y: u32) -> u32 {
         let row = if self.top_down { y } else { self.h - 1 - y } as usize * self.stride;
-        let x = x as usize;
-        let [b, g, r] = match self.bpp {
-            24 => self.pixels[row + x * 3..][..3].try_into().unwrap(),
+        let [b, g, r, a] = self.raw(row, x as usize);
+        // the colours are multiplied with the alpha already, only the white is missing
+        let on = |value: u8| (value as u32 + 255 - a as u32).min(255) as u8;
+        u32::from_le_bytes([on(b), on(g), on(r), 255])
+    }
+
+    /// Blue, green, red and alpha of every pixel, top row first. The alpha is 255 where
+    /// the bitmap has none, and the colours come out without it multiplied in.
+    pub fn bgra(&self) -> Vec<u8> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        // most are stored just the way they are wanted
+        let usual = self.bpp == 32 && self.masks[..3] == [0xff_0000, 0xff00, 0xff] && matches!(self.masks[3], 0 | 0xff00_0000);
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let row = if self.top_down { y } else { h - 1 - y } * self.stride;
+            if usual {
+                out.extend_from_slice(&self.pixels[row..row + w * 4]);
+            } else {
+                (0..w).for_each(|x| out.extend(self.raw(row, x)));
+            }
+        }
+        if usual && self.masks[3] == 0 {
+            out.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+        }
+        if self.masks[3] != 0 {
+            // stored multiplied with the alpha, wanted without
+            for pixel in out.chunks_exact_mut(4).filter(|pixel| pixel[3] < 255) {
+                let alpha = pixel[3] as u32;
+                pixel[..3].iter_mut().for_each(|value| *value = (*value as u32 * 255 + alpha / 2).checked_div(alpha).unwrap_or(0).min(255) as u8);
+            }
+        }
+        out
+    }
+
+    /// Blue, green, red and alpha of the pixel `x` in the row that starts at `row`.
+    fn raw(&self, row: usize, x: usize) -> [u8; 4] {
+        match self.bpp {
+            24 => {
+                let pixel = &self.pixels[row + x * 3..][..3];
+                [pixel[0], pixel[1], pixel[2], 255]
+            }
             16 => {
                 let at = row + x * 2;
                 self.channels(u16::from_le_bytes([self.pixels[at], self.pixels[at + 1]]) as u32)
@@ -72,25 +110,73 @@ impl<'a> Dib<'a> {
                 let shift = 8 - bpp as usize - bit % 8;
                 let index = (self.pixels[row + bit / 8] >> shift) as usize & ((1 << bpp) - 1);
                 match self.palette.get(index * 4..index * 4 + 3) {
-                    Some(color) => color.try_into().unwrap(),
-                    None => [0; 3],
+                    Some(color) => [color[0], color[1], color[2], 255],
+                    None => [0, 0, 0, 255],
                 }
             }
-        };
-        u32::from_le_bytes([b, g, r, 255])
+        }
     }
 
-    fn channels(&self, pixel: u32) -> [u8; 3] {
+    fn channels(&self, pixel: u32) -> [u8; 4] {
         let one = |mask: u32| match mask {
             0 => 0,
             _ => {
                 let shift = mask.trailing_zeros();
-                ((pixel & mask) >> shift) as u64 * 255 / (mask >> shift) as u64
+                (((pixel & mask) >> shift) as u64 * 255 / (mask >> shift) as u64) as u8
             }
         };
         let [r, g, b, a] = self.masks;
-        let alpha = if a == 0 { 255 } else { one(a) };
-        [b, g, r].map(|mask| ((one(mask) * alpha + 255 * (255 - alpha)) / 255) as u8)
+        [one(b), one(g), one(r), if a == 0 { 255 } else { one(a) }]
+    }
+}
+
+/// One colour value of a pixel that is `alpha` solid, laid on white.
+fn on_white(value: u8, alpha: u8) -> u8 {
+    ((value as u32 * alpha as u32 + 255 * (255 - alpha as u32)) / 255) as u8
+}
+
+/// Alpha, red, green, blue of one pixel out of `Dib::bgra`, on white.
+pub fn shown(bgra: &[u8], w: u32, x: u32, y: u32) -> u32 {
+    match bgra.get((y as usize * w as usize + x as usize) * 4..).and_then(|rest| rest.get(..4)) {
+        Some(p) => u32::from_le_bytes([on_white(p[0], p[3]), on_white(p[1], p[3]), on_white(p[2], p[3]), 255]),
+        None => 0xffff_ffff,
+    }
+}
+
+/// A bitmap for programs that know no transparency: what is see-through is on white.
+/// Takes pixels the way `Dib::bgra` gives them.
+pub fn plain(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
+    let mut out = header(40, w, h, 0);
+    rows(&mut out, w, bgra, |p| [on_white(p[0], p[3]), on_white(p[1], p[3]), on_white(p[2], p[3]), 255]);
+    out
+}
+
+/// A bitmap with the long header that says where the alpha is. The colours are multiplied
+/// with it, the way browsers write theirs.
+pub fn with_alpha(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
+    let mut out = header(124, w, h, 3);
+    for (at, value) in [(40, 0xff_0000u32), (44, 0xff00), (48, 0xff), (52, 0xff00_0000), (56, u32::from_le_bytes(*b"BGRs")), (108, 4)] {
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let times = |value: u8, alpha: u8| ((value as u32 * alpha as u32 + 127) / 255) as u8;
+    rows(&mut out, w, bgra, |p| [times(p[0], p[3]), times(p[1], p[3]), times(p[2], p[3]), p[3]]);
+    out
+}
+
+/// Size, width, height, one plane, 32 bits, and how the pixels are laid out.
+fn header(size: u32, w: u32, h: u32, compression: u32) -> Vec<u8> {
+    let mut out = vec![0; size as usize];
+    for (at, value) in [(0, size), (4, w), (8, h), (12, 1 | 32 << 16), (16, compression), (20, w.saturating_mul(h).saturating_mul(4))] {
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// Bitmaps start with the bottom row.
+fn rows(out: &mut Vec<u8>, w: u32, bgra: &[u8], pixel: impl Fn(&[u8]) -> [u8; 4]) {
+    out.reserve(bgra.len());
+    for row in bgra.chunks_exact((w as usize * 4).max(4)).rev() {
+        row.chunks_exact(4).for_each(|p| out.extend(pixel(p)));
     }
 }
 
@@ -192,6 +278,76 @@ pub mod tests {
         let b = dib(2, 1, 4, 0, 2, &colors, &[0x10, 0, 0, 0]);
         let d = Dib::parse(&b).unwrap();
         assert_eq!((d.color(0, 0), d.color(1, 0)), (WHITE, BLACK));
+    }
+
+    #[test]
+    fn pixels_come_out_top_row_first_with_their_alpha() {
+        // two rows, stored bottom up: blue below, half transparent red on top
+        let mut b = with_alpha(1, &[]);
+        b[8..12].copy_from_slice(&2i32.to_le_bytes());
+        b.extend([255, 0, 0, 255, 0, 0, 255, 128]);
+        assert_eq!(Dib::parse(&b).unwrap().bgra(), [0, 0, 255, 128, 255, 0, 0, 255]);
+        // no alpha in the bitmap means nothing is see-through
+        let b = dib(1, 2, 32, 0, 0, &[], &[1, 2, 3, 0, 4, 5, 6, 0]);
+        assert_eq!(Dib::parse(&b).unwrap().bgra(), [4, 5, 6, 255, 1, 2, 3, 255]);
+        let b = dib(2, 1, 24, 0, 0, &[], &[1, 2, 3, 4, 5, 6, 0, 0]);
+        assert_eq!(Dib::parse(&b).unwrap().bgra(), [1, 2, 3, 255, 4, 5, 6, 255]);
+        let b = dib(2, 1, 1, 0, 2, &[0, 0, 0, 0, 255, 255, 255, 0], &[0b0100_0000, 0, 0, 0]);
+        assert_eq!(Dib::parse(&b).unwrap().bgra(), [0, 0, 0, 255, 255, 255, 255, 255]);
+        let masks: Vec<u8> = [0xf800u32, 0x07e0, 0x001f].iter().flat_map(|m| m.to_le_bytes()).collect();
+        let b = dib(1, 1, 16, 3, 0, &masks, &[0x1f, 0, 0, 0]);
+        assert_eq!(Dib::parse(&b).unwrap().bgra(), [255, 0, 0, 255]);
+    }
+
+    /// Windows and the browsers multiply the colours of such a bitmap with its alpha.
+    #[test]
+    fn colours_in_a_bitmap_with_alpha_are_taken_as_multiplied() {
+        // half transparent white, stored as grey
+        let b = with_alpha(1, &[128, 128, 128, 128]);
+        let d = Dib::parse(&b).unwrap();
+        assert_eq!(d.color(0, 0), WHITE);
+        assert_eq!(d.bgra(), [255, 255, 255, 128]);
+        // and what comes out goes back in as it was
+        let again = super::with_alpha(1, 1, &d.bgra());
+        assert_eq!(again[124..], [128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn a_pixel_of_a_picture_is_shown_on_white() {
+        assert_eq!([shown(&THREE, 3, 0, 0), shown(&THREE, 3, 1, 0), shown(&THREE, 3, 2, 0)], [0xffff_0000, 0xff7f_ff7f, WHITE]);
+    }
+
+    /// Red, half transparent green, and nothing at all.
+    const THREE: [u8; 12] = [0, 0, 255, 255, 0, 255, 0, 128, 9, 9, 9, 0];
+
+    #[test]
+    fn a_plain_bitmap_has_what_is_transparent_on_white() {
+        let b = plain(3, 1, &THREE);
+        assert_eq!((&b[..4], b.len()), (&40u32.to_le_bytes()[..], 40 + 12));
+        let d = Dib::parse(&b).unwrap();
+        assert_eq!((d.w, d.h, d.color(0, 0), d.color(2, 0)), (3, 1, 0xffff_0000, WHITE));
+        // every pixel says it is solid, for the programs that do look at the fourth byte
+        assert_eq!(b[40..], [0, 0, 255, 255, 127, 255, 127, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn rows_go_into_a_bitmap_bottom_up() {
+        let two = [1, 1, 1, 255, 2, 2, 2, 255];
+        assert_eq!(plain(1, 2, &two)[40..], [2, 2, 2, 255, 1, 1, 1, 255]);
+        assert_eq!(super::with_alpha(1, 2, &two)[124..], [2, 2, 2, 255, 1, 1, 1, 255]);
+    }
+
+    /// The way browsers write it: colours multiplied with the alpha, masks in the header.
+    #[test]
+    fn a_bitmap_with_alpha_says_where_it_is() {
+        let b = super::with_alpha(3, 1, &THREE);
+        assert_eq!((&b[..4], b.len(), &b[16..20]), (&124u32.to_le_bytes()[..], 124 + 12, &3u32.to_le_bytes()[..]));
+        let masks: Vec<u32> = b[40..56].chunks(4).map(|m| u32::from_le_bytes(m.try_into().unwrap())).collect();
+        assert_eq!(masks, [0xff_0000, 0xff00, 0xff, 0xff00_0000]);
+        assert_eq!(&b[56..60], b"BGRs");
+        assert_eq!(b[124..], [0, 0, 255, 255, 0, 128, 0, 128, 0, 0, 0, 0]);
+        let d = Dib::parse(&b).unwrap();
+        assert_eq!((d.color(0, 0), d.color(2, 0)), (0xffff_0000, WHITE));
     }
 
     #[test]
