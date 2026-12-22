@@ -24,7 +24,7 @@ use std::{
     io,
     path::Path,
     ptr::{null, null_mut},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -40,9 +40,8 @@ pub const CLASS: &str = "chad";
 pub const SHOW: u32 = WM_APP + 1;
 pub const QUIT: u32 = WM_APP + 2;
 const NEWS: u32 = WM_APP + 3;
-const EXPLORER_IS_BACK: u32 = WM_APP + 4;
 const TICK: usize = 1;
-const TAKE_WIN_V: usize = 2;
+const NO_WIN_V: usize = 2;
 
 pub struct App {
     hwnd: HWND,
@@ -55,6 +54,8 @@ pub struct App {
     round: bool,
     /// Whether Win+V is ours.
     win_v: bool,
+    /// For as long as it is not.
+    shell: Shell,
     /// The cards are still on their way from the disk.
     loading: bool,
     /// While the panel is up.
@@ -92,6 +93,24 @@ struct Up {
     v_down: bool,
 }
 
+/// The Explorer behind the desktop, and since when it has been there.
+#[derive(Default)]
+struct Shell {
+    process: u32,
+    since: Option<Instant>,
+}
+
+impl Shell {
+    /// True once the same one has been there for three seconds. By then it has all the
+    /// keys it wants.
+    fn settled(&mut self, process: u32, now: Instant) -> bool {
+        if process != self.process || self.since.is_none() {
+            *self = Shell { process, since: Some(now) };
+        }
+        process != 0 && self.since.is_some_and(|since| now - since >= Duration::from_secs(3))
+    }
+}
+
 /// What the panel belongs to on the screen. It can get taller while it is up.
 struct Anchor {
     caret: Option<Rect>,
@@ -127,16 +146,32 @@ impl App {
         let (hwnd, round) = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
         deck.helper = Some(clips.helper());
-        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, round, win_v: false, loading: true, up: None, held: None };
+        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, round, win_v: false, shell: Shell::default(), loading: true, up: None, held: None };
         app.take_win_v();
         Ok(app)
     }
 
     fn take_win_v(&mut self) {
-        unsafe { KillTimer(self.hwnd, TAKE_WIN_V) };
-        self.win_v = self.win_v || keys::take_win_v(self.hwnd);
-        // for setup, which runs in another process and has to know
-        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.win_v as isize) };
+        self.win_v = keys::take_win_v(self.hwnd);
+        unsafe {
+            // for setup, which runs in another process and has to know
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.win_v as isize);
+            if self.win_v {
+                KillTimer(self.hwnd, NO_WIN_V);
+            } else {
+                SetTimer(self.hwnd, NO_WIN_V, 1000, None);
+            }
+        }
+    }
+
+    /// Not at any time. If Explorer still wants Win+V it has to get it now, and not at the
+    /// next logon, when it comes first anyway and nobody would know why.
+    fn without_win_v(&mut self) {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut process) };
+        if self.shell.settled(process, Instant::now()) {
+            self.take_win_v();
+        }
     }
 
     /// Until somebody posts QUIT.
@@ -158,7 +193,7 @@ impl App {
         match msg.message {
             _ if msg.hwnd != self.hwnd => return false,
             WM_HOTKEY => self.hotkey(w as i32, l as u32 & 0xffff, (l >> 16) as u16),
-            WM_TIMER if w == TAKE_WIN_V => self.take_win_v(),
+            WM_TIMER if w == NO_WIN_V => self.without_win_v(),
             WM_TIMER => self.tick(),
             WM_PAINT => self.paint(),
             WM_MOUSEMOVE => self.hover(x, y, (msg.pt.x, msg.pt.y)),
@@ -173,9 +208,6 @@ impl App {
             }
             NEWS => self.news(),
             SHOW => self.show(),
-            // Not right away. If Explorer still wants Win+V it has to get it now, and not
-            // at the next logon, when it comes first anyway and nobody would know why.
-            EXPLORER_IS_BACK if !self.win_v => _ = unsafe { SetTimer(self.hwnd, TAKE_WIN_V, 3000, None) },
             QUIT => unsafe { PostQuitMessage(0) },
             _ => return false,
         }
@@ -635,7 +667,6 @@ fn window() -> io::Result<(HWND, bool)> {
 
 /// Only for messages that do not go through the queue. The rest ends up in `App::handle`.
 unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    static TASKBAR: OnceLock<u32> = OnceLock::new();
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
@@ -644,12 +675,7 @@ unsafe extern "system" fn behave(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             unsafe { PostQuitMessage(0) };
             0
         }
-        _ => unsafe {
-            if msg == *TASKBAR.get_or_init(|| RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())) {
-                PostMessageW(hwnd, EXPLORER_IS_BACK, 0, 0);
-            }
-            DefWindowProcW(hwnd, msg, w, l)
-        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
 }
 
@@ -940,6 +966,16 @@ mod tests {
         b.key(VK_1);
         assert!(b.visible());
         assert!(b.app.up.as_ref().unwrap().panel.note.as_ref().unwrap().contains("blocking the clipboard"));
+    }
+
+    #[test]
+    fn win_v_has_to_wait_until_an_explorer_has_settled() {
+        let start = Instant::now();
+        let mut shell = Shell::default();
+        let mut at = |seconds: u64, process: u32| shell.settled(process, start + Duration::from_secs(seconds));
+        assert_eq!([at(0, 7), at(2, 7), at(3, 7), at(9, 7)], [false, false, true, true]);
+        // it restarts
+        assert_eq!([at(10, 0), at(20, 0), at(21, 8), at(23, 8), at(24, 8)], [false, false, false, false, true]);
     }
 
     #[test]
