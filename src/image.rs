@@ -45,10 +45,10 @@ impl Canvas<'_> {
     }
 
     fn each(&mut self, at: Rect, mut set: impl FnMut(i32, i32, &mut u32)) {
+        let (left, right) = (at.left.clamp(0, self.w), at.right.clamp(0, self.w));
         for y in at.top.max(0)..at.bottom.min(self.h) {
-            for x in at.left.max(0)..at.right.min(self.w) {
-                set(x, y, &mut self.px[(y * self.w + x) as usize]);
-            }
+            let row = &mut self.px[(y * self.w) as usize..];
+            (left..right).zip(&mut row[left as usize..]).for_each(|(x, px)| set(x, y, px));
         }
     }
 }

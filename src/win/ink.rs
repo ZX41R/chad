@@ -21,6 +21,8 @@ const FACES: [([&str; 2], i32, u32); 4] = [
 pub struct Fonts {
     dc: HDC,
     fonts: [HFONT; FACES.len()],
+    /// From the top of a letter to the bottom of the lowest one.
+    tall: [i32; FACES.len()],
 }
 
 impl Fonts {
@@ -36,7 +38,13 @@ impl Fonts {
             DeleteObject(first);
             make(names[1])
         });
-        Fonts { dc, fonts }
+        let tall = fonts.map(|font| unsafe {
+            let mut about = std::mem::zeroed::<TEXTMETRICW>();
+            SelectObject(dc, font);
+            GetTextMetricsW(dc, &mut about);
+            about.tmHeight
+        });
+        Fonts { dc, fonts, tall }
     }
 
     pub fn width(&self, face: Face, text: &str) -> i32 {
@@ -54,7 +62,8 @@ impl Fonts {
 
     /// How many of these have room in `room` pixels.
     pub fn fits(&self, face: Face, units: &[u16], room: i32) -> usize {
-        if units.is_empty() {
+        // less than nothing is no limit at all to Windows
+        if units.is_empty() || room <= 0 {
             return 0;
         }
         let (mut fit, mut size) = (0, unsafe { std::mem::zeroed() });
@@ -63,6 +72,22 @@ impl Fonts {
             GetTextExtentExPointW(self.dc, units.as_ptr(), units.len() as i32, room, &mut fit, null_mut(), &mut size);
         }
         fit as usize
+    }
+
+    /// Cut so that it fits, with dots at the end if something is missing. Windows can do
+    /// that too, but takes more than twice as long.
+    pub fn short(&self, face: Face, text: &str, room: i32) -> Vec<u16> {
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        if self.fits(face, &units, room) < units.len() {
+            let mut n = self.fits(face, &units, room - self.width(face, "\u{2026}"));
+            // no half emoji, and no space in front of the dots
+            while n > 0 && (units[n - 1] == b' ' as u16 || (0xd800..0xdc00).contains(&units[n - 1])) {
+                n -= 1;
+            }
+            units.truncate(n);
+            units.push(0x2026);
+        }
+        units
     }
 }
 
@@ -132,21 +157,23 @@ impl Ink {
         }
         for item in items {
             let Item::Text { at, face, color, side, text } = item else { continue };
-            let place = match side {
-                Side::Left => DT_LEFT,
-                Side::Right => DT_RIGHT,
-                Side::Middle => DT_CENTER,
-            };
-            let order = if right_to_left(text) { DT_RTLREADING } else { 0 };
-            let units: Vec<u16> = text.encode_utf16().collect();
+            let units = fonts.short(*face, text, at.w());
             if units.is_empty() {
                 continue;
             }
-            let mut rect = RECT { left: at.left, top: at.top, right: at.right, bottom: at.bottom };
+            let (x, side) = match side {
+                Side::Left => (at.left, TA_LEFT),
+                Side::Right => (at.right, TA_RIGHT),
+                Side::Middle => ((at.left + at.right) / 2, TA_CENTER),
+            };
+            let y = at.top + (at.h() - fonts.tall[*face as usize]) / 2;
+            let order = if right_to_left(text) { ETO_RTLREADING } else { 0 };
+            let clip = RECT { left: at.left, top: at.top, right: at.right, bottom: at.bottom };
             unsafe {
                 SelectObject(self.dc, fonts.fonts[*face as usize]);
                 SetTextColor(self.dc, color.swap_bytes() >> 8);
-                DrawTextW(self.dc, units.as_ptr(), units.len() as i32, &mut rect, DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_END_ELLIPSIS | place | order);
+                SetTextAlign(self.dc, side);
+                ExtTextOutW(self.dc, x, y, ETO_CLIPPED | order, &clip, units.as_ptr(), units.len() as u32, null_mut());
             }
         }
         unsafe { GdiFlush() };
@@ -205,6 +232,22 @@ mod tests {
             let lit = |inside: bool| (0..60 * 200).filter(|i| at.has(i % 200, i / 200) == inside && ink.pixels()[*i as usize] & 0xffffff != 0).count();
             assert!(lit(true) > 20 && lit(false) == 0, "{face:?} {} {}", lit(true), lit(false));
         }
+    }
+
+    #[test]
+    fn a_line_that_is_too_long_ends_in_dots() {
+        let fonts = Fonts::new(&Size::new(96));
+        let short = |text: &str, room| String::from_utf16(&fonts.short(Face::Text, text, room)).expect("cut an emoji in half");
+        assert_eq!(short("fits", 100), "fits");
+        for text in ["a line that is too long for this", &"\u{1f600}".repeat(30), &"\u{645}\u{631}\u{62d} ".repeat(20)] {
+            for room in 20..60 {
+                let cut = short(text, room);
+                assert!(cut.ends_with('\u{2026}') && fonts.width(Face::Text, &cut) <= room, "{cut:?} in {room}");
+                assert!(!cut.contains(" \u{2026}") && text.starts_with(cut.trim_end_matches('\u{2026}')));
+            }
+        }
+        // not even room for the dots
+        assert!(fonts.width(Face::Text, &short("wide", 3)) <= 20);
     }
 
     /// Windows reads from the pointer even if the length is 0, and Rust's leads nowhere.

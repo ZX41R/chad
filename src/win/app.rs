@@ -74,6 +74,8 @@ struct Up {
     panel: Panel,
     page: Page,
     ink: Ink,
+    /// Whether the window is on the screen yet.
+    shown: bool,
     inside: Inside,
     /// Which card that is the inside of.
     inside_of: u64,
@@ -269,6 +271,7 @@ impl App {
             page: Page::default(),
             panel,
             ink,
+            shown: false,
             inside: Inside::Loading,
             inside_of: 0,
             mouse: (mouse.x, mouse.y),
@@ -284,20 +287,12 @@ impl App {
             DwmSetWindowAttribute(self.hwnd, DWMWA_BORDER_COLOR as u32, &raw const line as _, 4);
             SetTimer(self.hwnd, TICK, 15, None);
         }
-        self.put();
         self.draw();
         // after the panel is on the screen, nobody is that fast with the next key
         if let Some(up) = &mut self.up {
             up.grab.take(up.layout);
         }
         watch_mouse(self.hwnd, true);
-    }
-
-    /// Puts the window where it belongs, as tall as the picture for it.
-    fn put(&mut self) {
-        let Some(up) = &self.up else { return };
-        let ((x, y), w, h) = (up.anchor.place(&up.size, up.ink.h), up.size.w, up.ink.h);
-        unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS) };
     }
 
     fn close(&mut self, vk: Option<u16>) {
@@ -402,14 +397,13 @@ impl App {
 
     fn draw(&mut self) {
         let Some(up) = &mut self.up else { return };
+        let Some((_, fonts)) = &self.fonts else { return };
         let h = view::height(&self.deck, up.panel.look, &up.size, up.anchor.room(&up.size));
         if h != up.ink.h
             && let Some(ink) = Ink::new(up.size.w, h)
         {
-            up.ink = ink;
-            self.put();
+            (up.ink, up.shown) = (ink, false);
         }
-        let (Some(up), Some((_, fonts))) = (&mut self.up, &self.fonts) else { return };
         let h = up.ink.h;
         if let (true, Some(spot)) = (up.panel.look, up.panel.selected())
             && let (Some(card), Some(path)) = (self.deck.get(spot), self.deck.path(spot))
@@ -435,6 +429,11 @@ impl App {
         };
         up.ink.draw(&view.draw(&up.page), fonts);
         unsafe {
+            // not before the picture for it is ready, or it is empty for a moment
+            if !std::mem::replace(&mut up.shown, true) {
+                let ((x, y), w) = (up.anchor.place(&up.size, h), up.size.w);
+                SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+            }
             let dc = GetDC(self.hwnd);
             up.ink.show(dc);
             ReleaseDC(self.hwnd, dc);
