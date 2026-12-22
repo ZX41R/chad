@@ -53,9 +53,15 @@ impl Private {
         }
     }
 
+    /// The thread of the test before may still be busy with it for a moment.
+    fn open(window: HWND) {
+        let free = (0..200).any(|_| unsafe { OpenClipboard(window) } != 0 || { std::thread::sleep(std::time::Duration::from_millis(5)); false });
+        assert!(free, "the clipboard stays taken");
+    }
+
     fn copy_as(owner: HWND, formats: &[(u32, &[u8])]) {
         unsafe {
-            assert!(OpenClipboard(owner) != 0);
+            Private::open(owner);
             EmptyClipboard();
             for (format, data) in formats {
                 let h = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
@@ -72,7 +78,7 @@ impl Private {
 
     pub fn paste(&self, format: u32) -> Option<Vec<u8>> {
         unsafe {
-            assert!(OpenClipboard(self.other) != 0);
+            Private::open(self.other);
             let h = GetClipboardData(format);
             let out = (!h.is_null()).then(|| std::slice::from_raw_parts(GlobalLock(h) as *const u8, GlobalSize(h)).to_vec());
             GlobalUnlock(h);

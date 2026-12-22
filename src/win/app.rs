@@ -1022,6 +1022,61 @@ mod tests {
         assert_eq!(lines, &["first line", "second line"]);
     }
 
+    /// Red, and half transparent green, as a PNG.
+    fn picture() -> Vec<u8> {
+        crate::win::decode::to_png(2, 1, &[0, 0, 255, 255, 0, 255, 0, 128]).unwrap()
+    }
+
+    fn format(name: &str) -> u32 {
+        unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide(name).as_ptr()) }
+    }
+
+    /// The whole way: copied by another program, kept, picked with a key, and made by the
+    /// other thread when somebody asks.
+    #[test]
+    fn a_picked_picture_is_made_for_whoever_asks() {
+        let mut b = Bench::new();
+        b.board.copy(&[(format("PNG"), &picture())]);
+        b.until(|app| app.deck.recent.len() == 1);
+        assert_eq!((b.app.deck.recent[0].head.kind, b.app.deck.recent[0].head.pixels), (crate::clip::Kind::Image, (2, 1)));
+        b.board.copy(&[]);
+        b.win_v();
+        b.key(VK_1);
+        b.wait(150);
+        assert!(b.board.paste(format("PNG")).unwrap().starts_with(&picture()));
+        assert!(b.board.paste(8).is_some() && b.board.paste(17).is_some());
+    }
+
+    #[test]
+    fn shift_and_enter_on_a_picture_paste_it_as_a_file() {
+        let mut b = Bench::new();
+        b.board.copy(&[(format("PNG"), &picture())]);
+        b.until(|app| app.deck.recent.len() == 1);
+        b.win_v();
+        b.press(100, MOD_SHIFT, VK_RETURN, 0);
+        b.wait(300);
+        let list = b.board.paste(15).unwrap();
+        let name: Vec<u16> = list[20..].chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).take_while(|u| *u != 0).collect();
+        let path = String::from_utf16_lossy(&name);
+        assert!(path.ends_with(".png") && fs::read(&path).unwrap() == picture(), "{path}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// An update or a logoff must not take the picture that was just pasted with it.
+    #[test]
+    fn a_pasted_picture_is_still_there_when_chad_has_gone() {
+        let mut b = Bench::new();
+        b.board.copy(&[(format("PNG"), &picture())]);
+        b.until(|app| app.deck.recent.len() == 1);
+        b.win_v();
+        b.key(VK_1);
+        b.wait(150);
+        let Bench { app, temp: _temp, board } = b;
+        drop(app);
+        sleep(Duration::from_millis(300));
+        assert!(board.paste(format("PNG")).is_some() && board.paste(8).is_some());
+    }
+
     #[test]
     fn a_card_that_is_gone_from_the_disk_brings_the_panel_back_with_a_note() {
         let mut b = Bench::with(&["one", "two"]);

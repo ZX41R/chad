@@ -2,7 +2,7 @@
 //! program put something there, and this is the only thread that ever waits.
 
 use super::{
-    board::{Board, picture_of, text_of},
+    board::{Board, picture_of, sweep, text_of},
     clock, clock_after,
     ink::Fonts,
     keys,
@@ -24,7 +24,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -85,7 +85,7 @@ impl Clips {
                 CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null())
             };
             let _ = ready.send(hwnd as usize);
-            Worker { hwnd, board: Board::new(hwnd), ui, message, dir, vault, tell, since: busy }.run(&asked);
+            Worker { hwnd, board: Board::attached(hwnd), ui, message, dir, vault, tell, since: busy }.run(&asked);
         });
         Clips { hwnd: started.recv().unwrap_or(0), jobs, news, since }
     }
@@ -134,7 +134,7 @@ fn named(hwnd: HWND) -> String {
 
 struct Worker {
     hwnd: HWND,
-    board: Board,
+    board: Box<Board>,
     ui: usize,
     message: u32,
     dir: PathBuf,
@@ -146,6 +146,7 @@ struct Worker {
 
 impl Worker {
     fn run(self, jobs: &Receiver<Job>) {
+        sweep(&std::env::temp_dir().join("chad"), SystemTime::now());
         // the panel is up and running by now
         match read(&self.dir, &*self.vault) {
             Ok(cards) => {
@@ -165,7 +166,9 @@ impl Worker {
             let mut msg = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 match msg.message {
-                    WM_CLIPBOARDUPDATE => _ = SetTimer(self.hwnd, SETTLED, SETTLE, None),
+                    // what we put there ourselves is no news
+                    WM_CLIPBOARDUPDATE if GetClipboardOwner() != self.hwnd => _ = SetTimer(self.hwnd, SETTLED, SETTLE, None),
+                    WM_CLIPBOARDUPDATE => {}
                     WM_TIMER => {
                         KillTimer(self.hwnd, SETTLED);
                         self.copied(GetForegroundWindow());
@@ -175,6 +178,8 @@ impl Worker {
                     _ => _ = DispatchMessageW(&msg),
                 }
             }
+            // now, while the picture that may still be promised can be made
+            DestroyWindow(self.hwnd);
         }
     }
 
@@ -223,7 +228,7 @@ impl Worker {
                 if asked.elapsed() > LATE {
                     return;
                 }
-                if !self.board.write(&body, plain) {
+                if !self.board.write(body, plain) {
                     let who = named(unsafe { GetOpenClipboardWindow() });
                     return self.say(News::Failed(format!("{who} is holding the clipboard")));
                 }
@@ -244,8 +249,8 @@ impl Worker {
         }
         match picture_of(&body) {
             Some(p) => {
-                let to = fit((p.w, p.h), (room.0.max(1) as u32, room.1.max(1) as u32));
-                Inside::Picture(scale((p.w, p.h), |x, y| p.color(x, y), to))
+                let to = fit(p.size(), (room.0.max(1) as u32, room.1.max(1) as u32));
+                Inside::Picture(scale(p.size(), |x, y| p.color(x, y), to))
             }
             None => Inside::Lines(vec!["No preview for this kind of picture".into()]),
         }

@@ -188,7 +188,8 @@ fn read_pin(item: &Path) -> Option<(Head, Body)> {
     let bitmap = [("RGV2aWNlSW5kZXBlbmRlbnRCaXRtYXBWNQ==", 17), ("RGV2aWNlSW5kZXBlbmRlbnRCaXRtYXA=", 8)];
     let found = bitmap.into_iter().find_map(|(name, format)| Some((format, get(name)?)));
     let (format, data) = found.or_else(|| Some((8, super::decode::to_dib(&get("Qml0bWFw")?)?)))?;
-    let head = picture(&data, Some(Dib::parse(&data)?), "");
+    let bitmap = Dib::parse(&data)?;
+    let head = picture(&data, (bitmap.w, bitmap.h), |x, y| bitmap.color(x, y), "");
     Some((head, Body([Some((Format::Number(format), data)), html].into_iter().flatten().collect())))
 }
 

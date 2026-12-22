@@ -1,19 +1,28 @@
 //! Reads the clipboard and puts things back on it.
 
 use super::{
+    decode::{pixels, to_png},
     source::{Source, Sources},
     theme, wide,
 };
 use crate::{
     clip::{Body, Format, Head},
-    dib::Dib,
+    dib::{self, Dib},
     image::thumb,
 };
-use std::{thread::sleep, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    fs,
+    path::Path,
+    ptr::null_mut,
+    thread::sleep,
+    time::{Duration, Instant, SystemTime},
+};
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HWND},
-    System::{DataExchange::*, Memory::*},
-    UI::HiDpi::GetDpiForSystem,
+    Foundation::{GlobalFree, HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM},
+    System::{DataExchange::*, Memory::*, SystemInformation::GetLocalTime},
+    UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
 };
 
 const BITMAP: u32 = 2;
@@ -36,7 +45,22 @@ pub struct Board {
     allowed: u32,
     /// Goes along with everything we write, so it does not come back as a new clip.
     ours: u32,
+    /// Says that a file list is to be copied, not moved.
+    effect: u32,
     sources: Sources,
+    /// The picture that is on the clipboard as promises, until something else is.
+    owed: RefCell<Option<Owed>>,
+    #[cfg(test)]
+    made: std::cell::Cell<u32>,
+}
+
+/// A pasted picture. Its shapes are made when a program asks for one, and no sooner.
+struct Owed {
+    body: Body,
+    /// Width, height and pixels, once a shape needed them.
+    pixels: Option<(u32, u32, Vec<u8>)>,
+    /// The formats that are on the clipboard for real by now.
+    made: Vec<u32>,
 }
 
 /// Holds the clipboard open and lets go when dropped.
@@ -48,7 +72,14 @@ impl Open {
             if unsafe { OpenClipboard(hwnd) } != 0 {
                 return Some(Open);
             }
-            sleep(Duration::from_millis(2 + 4 * wait as u64));
+            // whoever has it open may be asking for what we promised. Looking at the
+            // messages lets the answer through, a plain sleep would keep them waiting.
+            let until = Instant::now() + Duration::from_millis(2 + 4 * wait as u64);
+            while Instant::now() < until {
+                let mut msg = unsafe { std::mem::zeroed() };
+                unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) };
+                sleep(Duration::from_millis(1));
+            }
         }
         None
     }
@@ -71,22 +102,43 @@ impl Open {
     }
 
     fn set(&self, format: u32, data: &[u8]) -> bool {
-        unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
-            let to = GlobalLock(handle) as *mut u8;
-            if to.is_null() {
-                return false;
-            }
-            to.copy_from_nonoverlapping(data.as_ptr(), data.len());
-            GlobalUnlock(handle);
-            // the clipboard owns the memory from here on, unless it says no
-            let taken = !SetClipboardData(format, handle).is_null();
-            if !taken {
-                GlobalFree(handle);
-            }
-            taken
-        }
+        put(format, data)
     }
+}
+
+/// Needs the clipboard to be open, by whoever.
+fn put(format: u32, data: &[u8]) -> bool {
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
+        let to = GlobalLock(handle) as *mut u8;
+        if to.is_null() {
+            return false;
+        }
+        to.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        GlobalUnlock(handle);
+        // the clipboard owns the memory from here on, unless it says no
+        let taken = !SetClipboardData(format, handle).is_null();
+        if !taken {
+            GlobalFree(handle);
+        }
+        taken
+    }
+}
+
+/// What the window that owns the clipboard gets asked.
+unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let board = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Board;
+    if let Some(board) = unsafe { board.as_ref() } {
+        match msg {
+            WM_RENDERFORMAT => board.make(w as u32),
+            WM_RENDERALLFORMATS => board.make_all(),
+            // somebody else has copied something
+            WM_DESTROYCLIPBOARD => _ = board.owed.try_borrow_mut().map(|mut owed| owed.take()),
+            _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        }
+        return 0;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
 impl Drop for Open {
@@ -107,25 +159,46 @@ impl Board {
             private: [format("ExcludeClipboardContentFromMonitorProcessing"), format("Clipboard Viewer Ignore")],
             allowed: format("CanIncludeInClipboardHistory"),
             ours: format("chad"),
+            effect: format("Preferred DropEffect"),
             sources: Sources::new(theme::size(unsafe { GetDpiForSystem() }).px(16)),
+            owed: RefCell::new(None),
+            #[cfg(test)]
+            made: std::cell::Cell::new(0),
         }
+    }
+
+    /// On the heap, where its window finds it for as long as it lives. Only such a one
+    /// can keep the promises it makes when a picture is pasted.
+    pub fn attached(hwnd: HWND) -> Box<Board> {
+        let board = Box::new(Board::new(hwnd));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *board as isize);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, owner as *const () as isize);
+        }
+        board
     }
 
     /// What is on the clipboard now. Nothing if it is private, ours or not worth keeping.
     /// When nobody owns up to it, it came from the window in `front`.
     pub fn read(&self, front: HWND) -> Option<(Head, Body)> {
-        let (from, raw) = {
+        let fetch = |png: bool| {
             let open = Open::new(self.hwnd, 12)?;
-            let raw = self.collect(&open)?;
+            let raw = self.collect(&open, png)?;
             let owner = unsafe { GetClipboardOwner() };
-            (self.sources.of(if owner.is_null() { front } else { owner }), raw)
+            Some((self.sources.of(if owner.is_null() { front } else { owner }), raw))
         };
+        let (from, raw) = fetch(true)?;
+        let png = raw.first().is_some_and(|(format, _)| *format == self.png);
         // the clipboard is closed again, the slow part keeps nobody waiting
-        self.build(raw, from)
+        match self.build(raw, from) {
+            // a PNG nobody can read is no use, then the bitmap has to do
+            None if png => fetch(false).and_then(|(from, raw)| self.build(raw, from)),
+            built => built,
+        }
     }
 
     /// Asks only for what will be kept. Some programs draw or convert on demand and take their time.
-    fn collect(&self, open: &Open) -> Option<Vec<(u32, Vec<u8>)>> {
+    fn collect(&self, open: &Open, png: bool) -> Option<Vec<(u32, Vec<u8>)>> {
         let mut offered = Vec::new();
         while let format @ 1.. = unsafe { EnumClipboardFormats(offered.last().copied().unwrap_or(0)) } {
             offered.push(format);
@@ -139,9 +212,11 @@ impl Board {
         let want = match bitmap {
             _ if has(FILES) => vec![FILES, TEXT],
             _ if has(TEXT) => vec![TEXT, self.html, self.rtf],
+            // a PNG says all that the bitmap says in a fraction of the room
+            _ if png && has(self.png) => vec![self.png, self.html],
             // the first one listed is what the program really gave, Windows makes up the others
-            Some(&DIB_V5) => vec![DIB_V5, self.png, self.html],
-            Some(_) => vec![DIB, self.png, self.html],
+            Some(&DIB_V5) => vec![DIB_V5, self.html],
+            Some(_) => vec![DIB, self.html],
             None => return None,
         };
         Some(want.into_iter().filter(|f| has(*f)).filter_map(|f| Some((f, open.get(f)?))).collect())
@@ -161,7 +236,14 @@ impl Board {
         let head = match *format {
             TEXT => Head::text(&utf16(data), &from.name)?,
             FILES => Head::files(&paths(data)?, &from.name)?,
-            _ => picture(data, Dib::parse(data), &from.name),
+            f if f == self.png => {
+                let (w, h, px) = pixels(data)?;
+                picture(data, (w, h), |x, y| dib::shown(&px, w, x, y), &from.name)
+            }
+            _ => match Dib::parse(data) {
+                Some(bitmap) => picture(data, (bitmap.w, bitmap.h), |x, y| bitmap.color(x, y), &from.name),
+                None => Head::image((0, 0), data, None, &from.name),
+            },
         };
         let head = Head { icon: from.icon, ..head };
         let name = |format: u32| match format {
@@ -173,14 +255,24 @@ impl Board {
         Some((head, Body(raw.into_iter().map(|(f, data)| (name(f), data)).collect())))
     }
 
-    /// False when another program would not let go of the clipboard.
-    pub fn write(&self, body: &Body, plain: bool) -> bool {
+    /// False when another program would not let go of the clipboard. A picture goes on
+    /// as promises, or with `plain` as a file.
+    pub fn write(&self, body: Body, plain: bool) -> bool {
         let text = body.get(&Format::Number(TEXT));
         let list = body.get(&Format::Number(FILES)).and_then(paths);
-        let only = match (plain, text, list) {
+        let only = match (plain, text, &list) {
             (true, Some(text), _) => Some(text.to_vec()),
             (true, None, Some(paths)) => Some(wide(&paths.join("\r\n")).iter().flat_map(|u| u.to_le_bytes()).collect()),
             _ => None,
+        };
+        let picture = text.is_none() && list.is_none() && self.shapes().iter().any(|(_, stored)| body.get(stored).is_some());
+        // written before the clipboard is touched, it can take a moment
+        let file = match picture && plain {
+            true => match as_file(&body, &std::env::temp_dir().join("chad")) {
+                Some(file) => Some(file),
+                None => return false,
+            },
+            false => None,
         };
 
         let Some(open) = Open::new(self.hwnd, 12) else { return false };
@@ -189,15 +281,145 @@ impl Board {
         if let Some(only) = only {
             return open.set(TEXT, &only);
         }
+        if let Some(file) = file {
+            open.set(self.effect, &1u32.to_le_bytes());
+            return open.set(FILES, &file);
+        }
+        // promises need the window to be there for them when somebody asks
+        let promise = picture && unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } == self as *const Board as isize;
         let mut done = false;
-        for (format, data) in &body.0 {
+        if promise {
+            // every shape a program may want, each one made when it is asked for
+            for (format, _) in self.shapes() {
+                unsafe { SetClipboardData(format, null_mut()) };
+            }
+            done = true;
+        }
+        for (format, data) in body.0.iter().filter(|(format, _)| !promise || self.shapes().iter().all(|(_, shape)| shape != format)) {
             let format = match format {
                 Format::Number(n) => *n,
                 Format::Name(name) => unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) },
             };
             done |= open.set(format, data);
         }
+        if promise {
+            *self.owed.borrow_mut() = Some(Owed { body, pixels: None, made: Vec::new() });
+        }
         done
+    }
+
+    /// The shapes of a picture: the clipboard format and what it is stored as.
+    fn shapes(&self) -> [(u32, Format); 3] {
+        [(self.png, Format::Name("PNG".into())), (DIB_V5, Format::Number(DIB_V5)), (DIB, Format::Number(DIB))]
+    }
+
+    /// Somebody wants what was promised. The clipboard is open already, by them.
+    fn make(&self, format: u32) {
+        let Ok(mut owed) = self.owed.try_borrow_mut() else { return };
+        let Some(owed) = owed.as_mut() else { return };
+        let Some((_, stored)) = self.shapes().into_iter().find(|(shape, _)| *shape == format) else { return };
+        if owed.made.contains(&format) {
+            return;
+        }
+        // copied in this very shape, or made from the pixels
+        let made = match owed.body.get(&stored) {
+            Some(_) => None,
+            None => {
+                if owed.pixels.is_none() {
+                    owed.pixels = pixels_of(&owed.body);
+                }
+                let Some((w, h, px)) = &owed.pixels else { return };
+                match format {
+                    DIB => Some(dib::plain(*w, *h, px)),
+                    DIB_V5 => Some(dib::with_alpha(*w, *h, px)),
+                    _ => to_png(*w, *h, px),
+                }
+            }
+        };
+        let data = match (&made, owed.body.get(&stored)) {
+            (Some(made), _) => Cow::Borrowed(&made[..]),
+            (None, Some(stored)) => Cow::Borrowed(stored),
+            (None, None) => return,
+        };
+        if put(format, &data) {
+            owed.made.push(format);
+            #[cfg(test)]
+            self.made.set(self.made.get() + 1);
+        }
+    }
+
+    /// Windows asks for everything that is still owed when the owner is about to go.
+    /// For this one the owner has to open the clipboard itself.
+    fn make_all(&self) {
+        let Some(_open) = Open::new(self.hwnd, 12) else { return };
+        if unsafe { GetClipboardOwner() } == self.hwnd {
+            self.shapes().iter().for_each(|(format, _)| self.make(*format));
+        }
+    }
+
+    /// How many formats were made because somebody asked.
+    #[cfg(test)]
+    pub fn made(&self) -> u32 {
+        self.made.get()
+    }
+
+    #[cfg(test)]
+    pub fn promises(&self) -> bool {
+        self.owed.borrow().is_some()
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        unsafe {
+            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == self as *const Board as isize {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            }
+        }
+    }
+}
+
+/// Width, height and pixels of a stored picture, from the PNG if there is one.
+fn pixels_of(body: &Body) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(found) = body.get(&Format::Name("PNG".into())).and_then(pixels) {
+        return Some(found);
+    }
+    let bitmap = Dib::parse([DIB_V5, DIB].iter().find_map(|f| body.get(&Format::Number(*f)))?)?;
+    Some((bitmap.w, bitmap.h, bitmap.bgra()))
+}
+
+/// Writes the picture into `dir` as a PNG and gives the file list that names it.
+fn as_file(body: &Body, dir: &Path) -> Option<Vec<u8>> {
+    let png = match body.get(&Format::Name("PNG".into())) {
+        Some(png) => Cow::Borrowed(png),
+        None => {
+            let (w, h, px) = pixels_of(body)?;
+            Cow::Owned(to_png(w, h, &px)?)
+        }
+    };
+    fs::create_dir_all(dir).ok()?;
+    let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut now) };
+    let name = format!("Picture {}-{:02}-{:02} {:02}.{:02}.{:02}", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    // two in the same second are two files
+    let path = (0..).map(|n| dir.join(if n == 0 { format!("{name}.png") } else { format!("{name} ({n}).png") })).find(|path| !path.exists())?;
+    fs::write(&path, &png).ok()?;
+    // a header that says where the names start and that they are wide, the name, and a zero more
+    let mut list = 20u32.to_le_bytes().to_vec();
+    list.extend([0; 12]);
+    list.extend(1u32.to_le_bytes());
+    list.extend(wide(&path.display().to_string()).iter().flat_map(|u| u.to_le_bytes()));
+    list.extend([0, 0]);
+    Some(list)
+}
+
+/// Takes away the files of pictures that were pasted as a file a day ago or longer.
+pub fn sweep(dir: &Path, now: SystemTime) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|file| file.modified()).is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > Duration::from_secs(86_400)));
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -207,15 +429,40 @@ pub fn text_of(body: &Body) -> Option<String> {
     text.or_else(|| Some(paths(body.get(&Format::Number(FILES))?)?.join("\n")))
 }
 
-/// What the list shows of a picture.
-pub fn picture(data: &[u8], picture: Option<Dib>, from: &str) -> Head {
-    let size = picture.as_ref().map_or((0, 0), |p| (p.w, p.h));
+/// What the list shows of a picture. `color` gives its pixels on white.
+pub fn picture(data: &[u8], size: (u32, u32), color: impl Fn(u32, u32) -> u32, from: &str) -> Head {
     let tall = theme::size(unsafe { GetDpiForSystem() }).thumb() as u32;
-    Head::image(size, data, picture.map(|p| thumb(size, |x, y| p.color(x, y), tall)), from)
+    Head::image(size, data, Some(thumb(size, color, tall)), from)
 }
 
-pub fn picture_of(body: &Body) -> Option<Dib<'_>> {
-    Dib::parse([DIB, DIB_V5].iter().find_map(|f| body.get(&Format::Number(*f)))?)
+/// A stored picture, to look at.
+pub enum Shown<'a> {
+    Bitmap(Dib<'a>),
+    Pixels(u32, u32, Vec<u8>),
+}
+
+impl Shown<'_> {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Shown::Bitmap(bitmap) => (bitmap.w, bitmap.h),
+            Shown::Pixels(w, h, _) => (*w, *h),
+        }
+    }
+
+    /// Alpha, red, green, blue, on white.
+    pub fn color(&self, x: u32, y: u32) -> u32 {
+        match self {
+            Shown::Bitmap(bitmap) => bitmap.color(x, y),
+            Shown::Pixels(w, _, px) => dib::shown(px, *w, x, y),
+        }
+    }
+}
+
+pub fn picture_of(body: &Body) -> Option<Shown<'_>> {
+    if let Some((w, h, px)) = body.get(&Format::Name("PNG".into())).and_then(pixels) {
+        return Some(Shown::Pixels(w, h, px));
+    }
+    Dib::parse([DIB, DIB_V5].iter().find_map(|f| body.get(&Format::Number(*f)))?).map(Shown::Bitmap)
 }
 
 fn utf16(bytes: &[u8]) -> String {
@@ -313,6 +560,173 @@ mod tests {
         assert_eq!(from(null_mut()), us);
     }
 
+    /// Red, and half transparent green.
+    const TWO: [u8; 8] = [0, 0, 255, 255, 0, 255, 0, 128];
+
+    fn png() -> Vec<u8> {
+        crate::win::decode::to_png(2, 1, &TWO).unwrap()
+    }
+
+    fn formats(body: &Body) -> Vec<Format> {
+        body.0.iter().map(|(format, _)| format.clone()).collect()
+    }
+
+    /// The bitmap of a screen is fifteen times its PNG, and says nothing the PNG does not.
+    #[test]
+    fn a_picture_that_comes_with_a_png_is_kept_as_the_png_alone() {
+        let p = Private::new();
+        p.copy(&[(DIB_V5, &crate::dib::with_alpha(2, 1, &TWO)), (name("PNG"), &png()), (name("HTML Format"), b"<img src=x>\0")]);
+        let (head, body) = p.read().unwrap();
+        assert_eq!((head.kind, head.pixels, head.thumb.is_some()), (Kind::Image, (2, 1), true));
+        assert_eq!(formats(&body), [Format::Name("PNG".into()), Format::Name("HTML Format".into())]);
+        assert!(body.get(&Format::Name("PNG".into())).unwrap().starts_with(&png()));
+    }
+
+    #[test]
+    fn a_picture_without_a_png_is_kept_as_the_bitmap_it_is() {
+        let p = Private::new();
+        let with_alpha = crate::dib::with_alpha(2, 1, &TWO);
+        p.copy(&[(DIB_V5, &with_alpha)]);
+        let (head, body) = p.read().unwrap();
+        assert_eq!((head.pixels, formats(&body)), ((2, 1), vec![Format::Number(DIB_V5)]));
+        assert!(body.get(&Format::Number(DIB_V5)).unwrap().starts_with(&with_alpha));
+        p.copy(&[(DIB, &crate::dib::plain(2, 1, &TWO))]);
+        assert_eq!(formats(&p.read().unwrap().1), [Format::Number(DIB)]);
+    }
+
+    #[test]
+    fn a_png_and_nothing_else_is_a_picture_too() {
+        let p = Private::new();
+        p.copy(&[(name("PNG"), &png())]);
+        let (head, body) = p.read().unwrap();
+        assert_eq!((head.kind, head.pixels, formats(&body)), (Kind::Image, (2, 1), vec![Format::Name("PNG".into())]));
+    }
+
+    #[test]
+    fn a_png_nobody_can_read_leaves_the_bitmap() {
+        let p = Private::new();
+        p.copy(&[(DIB, &crate::dib::plain(2, 1, &TWO)), (name("PNG"), b"says it is a PNG")]);
+        let (head, body) = p.read().unwrap();
+        assert_eq!((head.pixels, formats(&body)), ((2, 1), vec![Format::Number(DIB)]));
+    }
+
+    fn picture() -> Body {
+        Body(vec![(Format::Name("PNG".into()), png()), (Format::Name("HTML Format".into()), b"<img src=x>\0".to_vec())])
+    }
+
+    /// PNG for the programs that know it, a bitmap with its alpha, and one on white for
+    /// those that would show what is see-through as black.
+    #[test]
+    fn a_pasted_picture_is_there_in_every_shape_a_program_may_want() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        assert!(board.write(picture(), false));
+        assert!(p.paste(name("PNG")).unwrap().starts_with(&png()));
+        assert!(p.paste(DIB_V5).unwrap().starts_with(&crate::dib::with_alpha(2, 1, &TWO)));
+        assert!(p.paste(DIB).unwrap().starts_with(&crate::dib::plain(2, 1, &TWO)));
+        assert!(p.paste(name("HTML Format")).unwrap().starts_with(b"<img src=x>"));
+    }
+
+    #[test]
+    fn a_pasted_bitmap_is_there_as_a_png_too() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        let solid = [1, 2, 3, 255, 4, 5, 6, 255];
+        let bitmap = crate::dib::plain(2, 1, &solid);
+        assert!(board.write(Body(vec![(Format::Number(DIB), bitmap.clone())]), false));
+        assert_eq!(crate::win::decode::pixels(&p.paste(name("PNG")).unwrap()), Some((2, 1, solid.to_vec())));
+        assert!(p.paste(DIB).unwrap().starts_with(&bitmap));
+    }
+
+    /// A screen as a bitmap is 33 MB. Nobody should wait for three of them to get one.
+    #[test]
+    fn nothing_is_made_before_somebody_asks_for_it() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        board.write(picture(), false);
+        assert_eq!(board.made(), 0);
+        p.paste(DIB);
+        assert_eq!(board.made(), 1);
+        p.paste(DIB);
+        p.paste(name("PNG"));
+        assert_eq!(board.made(), 2);
+    }
+
+    #[test]
+    fn a_new_copy_ends_the_promises() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        board.write(picture(), false);
+        assert!(board.promises());
+        p.copy(&[(TEXT, &utf16("something else"))]);
+        assert!(!board.promises());
+    }
+
+    /// Windows asks for everything that is still owed when the owner is about to go.
+    #[test]
+    fn what_was_promised_is_still_there_when_chad_is_gone() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        board.write(picture(), false);
+        unsafe { SendMessageW(p.hwnd, WM_RENDERALLFORMATS, 0, 0) };
+        drop(board);
+        assert!(p.paste(DIB_V5).is_some() && p.paste(DIB).is_some() && p.paste(name("PNG")).is_some());
+    }
+
+    /// chad looks at the clipboard after every change, its own included. A program that
+    /// asks for the picture in that moment must not wait until chad gives up.
+    #[test]
+    fn a_promise_is_kept_while_the_owner_waits_for_the_clipboard() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        board.write(picture(), false);
+        let (desktop, png, (opened, ready)) = (crate::win::private::desktop(), name("PNG"), std::sync::mpsc::channel());
+        let other = std::thread::spawn(move || unsafe {
+            crate::win::private::enter(desktop);
+            assert!(OpenClipboard(null_mut()) != 0);
+            opened.send(()).unwrap();
+            let asked = std::time::Instant::now();
+            let got = !GetClipboardData(png).is_null();
+            CloseClipboard();
+            (got, asked.elapsed())
+        });
+        ready.recv().unwrap();
+        let _ = Open::new(p.hwnd, 12);
+        // without this the thread above would never get its answer and the test would hang
+        while !other.is_finished() {
+            let mut msg = unsafe { std::mem::zeroed() };
+            unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) };
+            sleep(Duration::from_millis(1));
+        }
+        let (got, took) = other.join().unwrap();
+        assert!(got && took < Duration::from_millis(150), "{got} {took:?}");
+    }
+
+    #[test]
+    fn files_of_pictures_pasted_as_a_file_go_after_a_day() {
+        let t = crate::deck::tests::Temp::new();
+        let (old, new) = (t.0.join("old.png"), t.0.join("new.png"));
+        fs::write(&old, "x").unwrap();
+        fs::write(&new, "x").unwrap();
+        let now = SystemTime::now();
+        fs::File::options().write(true).open(&old).unwrap().set_modified(now - Duration::from_secs(90_000)).unwrap();
+        sweep(&t.0, now);
+        assert!(!old.exists() && new.exists());
+    }
+
+    #[test]
+    fn a_picture_pasted_the_plain_way_goes_out_as_a_file() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        assert!(board.write(picture(), true));
+        let list = paths(&p.paste(FILES).unwrap()).unwrap();
+        assert!(list.len() == 1 && list[0].ends_with(".png"), "{list:?}");
+        assert_eq!(crate::win::decode::pixels(&std::fs::read(&list[0]).unwrap()), Some((2, 1, TWO.to_vec())));
+        std::fs::remove_file(&list[0]).unwrap();
+        // and nothing else that a program could take in its place
+        assert!(p.paste(name("PNG")).is_none() && p.paste(DIB).is_none());
+    }
+
     /// Password managers mark what they copy. All three ways have to be respected.
     #[test]
     fn private_clips_are_left_alone() {
@@ -331,7 +745,7 @@ mod tests {
         let p = Private::new();
         p.copy(&[(TEXT, &utf16("again"))]);
         let (_, body) = p.read().unwrap();
-        assert!(Board::new(p.hwnd).write(&body, false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false));
         assert!(p.read().is_none());
     }
 
@@ -340,10 +754,10 @@ mod tests {
         let p = Private::new();
         let html = b"Version:0.9\r\n<i>x</i>\0".to_vec();
         let body = Body(vec![(Format::Number(TEXT), utf16("x")), (Format::Name("HTML Format".into()), html.clone())]);
-        assert!(Board::new(p.hwnd).write(&body, false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("x")));
         assert!(p.paste(name("HTML Format")).unwrap().starts_with(&html));
-        assert!(Board::new(p.hwnd).write(&body, true));
+        assert!(Board::new(p.hwnd).write(body.clone(), true));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("x")));
         assert_eq!(p.paste(name("HTML Format")), None);
     }
@@ -360,7 +774,7 @@ mod tests {
         assert_eq!(thumb.w, thumb.h * 2);
         assert_eq!((thumb.px[0], thumb.px[thumb.w as usize - 1]), (0xffff_ffff, 0xff00_0000));
         assert_eq!(body.0.len(), 1);
-        assert!(Board::new(p.hwnd).write(&body, false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false));
         assert!(p.paste(8).unwrap().starts_with(&bitmap));
     }
 
@@ -380,9 +794,9 @@ mod tests {
         p.copy(&[(15, &list)]);
         let (head, body) = p.read().unwrap();
         assert_eq!((head.kind, head.lines, head.line.as_str()), (Kind::Files, 2, "2 files: one.txt, \u{645}.txt"));
-        assert!(Board::new(p.hwnd).write(&body, false));
+        assert!(Board::new(p.hwnd).write(body.clone(), false));
         assert!(p.paste(15).unwrap().starts_with(&list));
-        assert!(Board::new(p.hwnd).write(&body, true));
+        assert!(Board::new(p.hwnd).write(body.clone(), true));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("C:\\a\\one.txt\r\nC:\\a\\\u{645}.txt")));
     }
 
