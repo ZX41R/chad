@@ -70,13 +70,17 @@ pub fn claim(hive: &Hive, exe: &Path) -> bool {
 
 /// Puts chad where Windows looks for programs, and this version of it.
 pub fn list(hive: &Hive, exe: &Path) {
-    let exe = exe.display().to_string();
-    hive.set_text(PATHS, "", &exe);
-    for (name, value) in [("DisplayName", "chad"), ("DisplayVersion", env!("CARGO_PKG_VERSION")), ("DisplayIcon", &exe), ("UninstallString", &format!("\"{exe}\" undo"))] {
+    let (file, home) = (exe.display().to_string(), exe.parent().map_or(String::new(), |dir| dir.display().to_string()));
+    hive.set_text(PATHS, "", &file);
+    for (name, value) in [("DisplayName", "chad"), ("DisplayVersion", env!("CARGO_PKG_VERSION")), ("DisplayIcon", &file), ("InstallLocation", &home), ("UninstallString", &format!("\"{file}\" undo"))] {
         hive.set_text(UNINSTALL, name, value);
     }
     for button in ["NoModify", "NoRepair"] {
         hive.set_number(UNINSTALL, button, 1);
+    }
+    // in KB, Settings shows it next to the name
+    if let Ok(on_disk) = fs::metadata(exe) {
+        hive.set_number(UNINSTALL, "EstimatedSize", on_disk.len().div_ceil(1024) as u32);
     }
 }
 
@@ -380,6 +384,18 @@ pub mod tests {
     }
 
     #[test]
+    fn the_settings_show_where_it_is_and_how_big() {
+        let (s, t) = (Scratch::new("size"), Temp::new());
+        let exe = t.0.join("chad.exe");
+        fs::write(&exe, vec![0u8; 3000]).unwrap();
+        claim(&s.0, &exe);
+        let entry = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\chad";
+        // in KB, and a part of one counts
+        assert_eq!(s.0.number(entry, "EstimatedSize"), Some(3));
+        assert_eq!(s.0.text(entry, "InstallLocation"), Some(t.0.display().to_string()));
+    }
+
+    #[test]
     fn the_settings_show_the_new_version_after_an_update() {
         let s = Scratch::new("update");
         let entry = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\chad";
@@ -469,8 +485,11 @@ pub mod tests {
         s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
     }
 
-    /// Lays out a Pinned folder: id, timestamp, then file name and content of each format.
-    pub fn pinned(t: &Temp, items: &[(&str, &str, &[(&str, Vec<u8>)])]) -> PathBuf {
+    /// Id, timestamp, then file name and content of each format.
+    type Pin<'a> = (&'a str, &'a str, &'a [(&'a str, Vec<u8>)]);
+
+    /// Lays out a Pinned folder.
+    pub fn pinned(t: &Temp, items: &[Pin]) -> PathBuf {
         let root = t.0.join("Pinned");
         let set = root.join("{6E5060FA-167B-439D-8DA4-DD51A7D9D3A9}");
         let mut list = Vec::new();
