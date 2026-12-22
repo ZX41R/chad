@@ -32,7 +32,8 @@ It isn't signed and SmartScreen will complain. More info, Run anyway. Or build i
     win+v            open, again to close
     1 to 9           paste a recent clip
     f1 to f10        paste a pin
-    enter            paste the selected one, with shift as plain text
+    enter            paste the selected one
+    shift+enter      the same without its formatting, a picture as a PNG file
     letters          search
     space            look inside, right arrow while searching
     tab              pin or unpin
@@ -49,6 +50,8 @@ The mouse works too.
 The panel never takes the focus. Whatever you were typing in stays in front, and that's where the paste goes. The keys are plain `RegisterHotKey` ones, taken when the panel opens and given back when it closes. There's no keyboard hook and no network code.
 
 Every clip is a file: compressed, AES-256-GCM, with a random key that DPAPI wraps for your Windows account. The order and the F key are in the file name. Pinning is a rename and there's no index to break. It keeps 500 clips or 128 MB. Pins don't count.
+
+A picture is kept once, as the PNG if the program that copied it gave one. When you paste it the clipboard gets promises: a PNG, a bitmap with its transparency, and one with the transparent parts on white for the programs that would show them black. chad makes the one the program asks for, when it asks. With a folder in front the picture arrives as a PNG file, and shift+enter does that anywhere. Those files go to `%TEMP%\chad`, they are not encrypted, and chad clears them out once they are a day old.
 
 One thread does all the clipboard and disk work, another one draws. If a program hangs halfway through a copy, the first one waits and the panel still opens.
 
