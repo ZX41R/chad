@@ -74,11 +74,17 @@ const MAX_HEAD: usize = 1 << 20;
 
 /// Writes a file so that it is there in full or not at all, also after a power cut.
 pub fn put(path: &Path, data: &[u8]) -> io::Result<()> {
+    swap_in(path, data, true)
+}
+
+fn swap_in(path: &Path, data: &[u8], flush: bool) -> io::Result<()> {
     let part = path.with_extension("part");
     let mut file = fs::File::create(&part)?;
     file.write_all(data)?;
-    // or the new name could make it to the disk before the data does
-    file.sync_all()?;
+    if flush {
+        // or the new name could make it to the disk before the data does
+        file.sync_all()?;
+    }
     drop(file);
     fs::rename(&part, path)
 }
@@ -91,15 +97,18 @@ pub struct Sealed {
 }
 
 impl Sealed {
+    /// Leaves it to Windows when the data really goes to the disk, a slow one takes up to
+    /// 300 ms for that and the next paste would have to wait. The price is losing a clip
+    /// when the power goes right after the copy.
     pub fn save(&self) -> io::Result<()> {
-        put(&self.path, &self.file)
+        swap_in(&self.path, &self.file, false)
     }
 }
 
-/// Puts a clip into its own file.
+/// Puts a clip into its own file and waits until it is safe there.
 pub fn write(dir: &Path, vault: &dyn Vault, head: Head, body: &Body, at: u64) -> io::Result<Card> {
     let sealed = seal(dir, vault, head, body, at)?;
-    sealed.save()?;
+    put(&sealed.path, &sealed.file)?;
     Ok(sealed.card)
 }
 

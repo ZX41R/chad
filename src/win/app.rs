@@ -678,6 +678,8 @@ mod tests {
                 b.copy(text);
                 b.until(|app| app.deck.recent.len() == i + 1);
             }
+            // they are in the list before the disk has them
+            b.until(|app| (0..texts.len()).all(|i| app.deck.path(Spot::Recent(i)).unwrap().exists()));
             b
         }
 
