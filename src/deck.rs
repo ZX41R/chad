@@ -71,6 +71,11 @@ fn path(dir: &Path, slot: u32, at: u64) -> PathBuf {
     }
 }
 
+/// Newest first, pins by slot.
+fn order(card: &Card) -> (u32, u64) {
+    (card.slot, if card.slot == 0 { !card.at } else { card.at })
+}
+
 /// The first time from `at` on that no card in the deck has yet.
 fn free(dir: &Path, at: u64) -> u64 {
     (at..).find(|at| !path(dir, 0, *at).exists()).unwrap_or(at)
@@ -122,8 +127,8 @@ impl Deck {
                 list.push(Card { head, at, slot, bytes });
             }
         }
-        deck.recent.sort_by_key(|c| std::cmp::Reverse(c.at));
-        deck.pins.sort_by_key(|c| (c.slot, c.at));
+        deck.recent.sort_unstable_by_key(order);
+        deck.pins.sort_unstable_by_key(order);
         // a crash in the middle of a swap leaves two in one slot
         for i in 1..deck.pins.len() {
             if deck.pins[i].slot == deck.pins[i - 1].slot {
@@ -131,7 +136,7 @@ impl Deck {
                 deck.rename_pin(i, slot)?;
             }
         }
-        deck.pins.sort_by_key(|c| c.slot);
+        deck.pins.sort_unstable_by_key(order);
         Ok(deck)
     }
 
@@ -191,7 +196,7 @@ impl Deck {
         let mut card = self.recent.remove(recent);
         card.slot = slot;
         self.pins.push(card);
-        self.pins.sort_by_key(|c| c.slot);
+        self.pins.sort_unstable_by_key(order);
         Ok(())
     }
 
@@ -222,7 +227,7 @@ impl Deck {
             self.rename_pin(a, slot_a)?;
             return Err(e);
         }
-        self.pins.sort_by_key(|c| c.slot);
+        self.pins.sort_unstable_by_key(order);
         Ok(())
     }
 

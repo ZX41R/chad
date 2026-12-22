@@ -118,7 +118,7 @@ pub fn import(pinned: &Path, dir: &Path, vault: &dyn Vault, deck: &mut Deck) -> 
             items.push((timestamp(&list, &id).or_else(folder_time).unwrap_or(0), item));
         }
     }
-    items.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    items.sort_unstable_by_key(|(at, _): &(u64, PathBuf)| !at);
 
     let mut moved = Moved::default();
     for (at, item) in items {
@@ -232,7 +232,7 @@ pub fn restart_explorer(between: impl Fn()) -> bool {
         let started = Instant::now();
         while gone && GetShellWindow().is_null() {
             if started.elapsed() > Duration::from_secs(8) {
-                let _ = std::process::Command::new("explorer.exe").spawn();
+                super::launch("explorer.exe");
                 std::thread::sleep(Duration::from_secs(3));
                 break;
             }

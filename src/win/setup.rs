@@ -11,7 +11,7 @@
 use super::{
     app::{App, CLASS, QUIT, RETRY, SHOW},
     ask::ask,
-    now,
+    launch, now,
     registry::Hive,
     seal::Safe,
     takeover::{self, Moved, claim, claimed, count, give_back, import, restart_explorer, windows_pins},
@@ -24,7 +24,6 @@ use crate::{
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    process::Command,
     ptr::{null, null_mut},
     sync::Arc,
     thread::sleep,
@@ -86,7 +85,7 @@ fn start(home: &Path) {
         return;
     }
     if find().is_null() {
-        let _ = Command::new(&own).arg("run").spawn();
+        launch(&format!("\"{}\" run", own.display()));
         wait(|| !find().is_null());
     }
     if first {
@@ -188,7 +187,7 @@ pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
         let (copy, new) = (home.join("windows-pins"), home.join("windows-pins.new"));
         copy_folder(pinned, &new)?;
         if copy.exists() {
-            fs::remove_dir_all(&copy)?;
+            fs::rename(&copy, home.join(format!("windows-pins-{}", now())))?;
         }
         fs::rename(&new, &copy)?;
     }

@@ -17,28 +17,33 @@ pub struct Glyph {
     pub top: i32,
     pub rows: i32,
     w: i32,
-    first: i32,
-    data: &'static [u8],
+    data: [u16; 32],
 }
 
 impl Glyph {
     /// `y` counts from the first drawn row.
     pub fn bit(&self, x: i32, y: i32) -> bool {
-        let at = ((self.first + y) * self.w + x) as usize;
-        self.data[at / 8] & (0x80 >> (at % 8)) != 0
+        self.data[y as usize] >> (self.w - 1 - x) & 1 != 0
     }
 }
 
 impl Face {
     pub fn glyph(&self, c: char) -> Option<Glyph> {
         let at = index(c)? * 4;
-        Some(Glyph {
-            first: u16_at(self.table, at) as i32,
-            top: self.table[at + 2] as i32,
-            rows: self.table[at + 3] as i32,
-            w: self.w,
-            data: self.rows,
-        })
+        let mut next = u16_at(self.table, at) as usize * 8;
+        let mut bit = || {
+            next += 1;
+            self.rows[(next - 1) / 8] >> (7 - (next - 1) % 8) & 1
+        };
+        let (rows, mut data, mut row) = (self.table[at + 3] as usize, [0; 32], 0);
+        for out in &mut data[..rows] {
+            // a 0 means the same as above
+            if bit() != 0 {
+                row = (0..self.w).fold(0, |row, _| row << 1 | bit() as u16);
+            }
+            *out = row;
+        }
+        Some(Glyph { top: self.table[at + 2] as i32, rows: rows as i32, w: self.w, data })
     }
 }
 

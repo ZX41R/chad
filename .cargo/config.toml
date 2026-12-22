@@ -1,0 +1,8 @@
+# No vcruntime140.dll needed, not every Windows has it. The rest of the C runtime
+# comes with Windows since 10, so that part stays out of the exe.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]

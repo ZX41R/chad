@@ -17,6 +17,7 @@ pub mod takeover;
 
 use std::{
     path::Path,
+    ptr::null,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::SystemTime,
 };
@@ -53,6 +54,22 @@ pub fn program(hwnd: HWND) -> String {
     }
     let path = String::from_utf16_lossy(&path[..len as usize]);
     Path::new(&path).file_stem().map_or(String::new(), |s| s.to_string_lossy().to_lowercase())
+}
+
+/// Starts a program and does not wait for it. Goes through CreateProcess directly,
+/// std::process would be 40 KB of the exe.
+pub fn launch(line: &str) -> bool {
+    unsafe {
+        let mut line = wide(line);
+        let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
+        let mut started = std::mem::zeroed();
+        let ok = CreateProcessW(null(), line.as_mut_ptr(), null(), null(), 0, 0, null(), null(), &start, &mut started) != 0;
+        if ok {
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+        }
+        ok
+    }
 }
 
 static LAST: AtomicU64 = AtomicU64::new(0);
