@@ -52,7 +52,9 @@ pub struct App {
     fonts: Option<(Size, Fonts)>,
     /// Whether Win+V is ours.
     win_v: bool,
-    /// For as long as it is not.
+    /// The Explorer it was free under, until that one has lasted another second.
+    under: Option<u32>,
+    /// For as long as it is not surely ours.
     shell: Shell,
     /// The cards are still on their way from the disk.
     loading: bool,
@@ -113,6 +115,38 @@ impl Shell {
     }
 }
 
+/// What to do about Win+V once a second, for as long as it is not surely ours.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Step {
+    Wait,
+    Take,
+    Keep,
+    LetGo,
+}
+
+impl Shell {
+    /// `under` is the Explorer that Win+V was free under a second ago, if it was. One
+    /// that is gone since had only let go of its keys on the way out.
+    fn step(&mut self, process: u32, now: Instant, under: Option<u32>) -> Step {
+        match under {
+            Some(under) if under == process => Step::Keep,
+            Some(_) => {
+                *self = Shell::default();
+                Step::LetGo
+            }
+            None if self.settled(process, now) => Step::Take,
+            None => Step::Wait,
+        }
+    }
+}
+
+/// The process behind the desktop, 0 if there is none.
+fn explorer() -> u32 {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut process) };
+    process
+}
+
 /// What the panel belongs to on the screen. It can get taller while it is up.
 struct Anchor {
     caret: Option<Rect>,
@@ -148,31 +182,34 @@ impl App {
         let hwnd = window()?;
         let clips = Clips::start(hwnd, NEWS, dir, vault);
         deck.helper = Some(clips.helper());
-        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, win_v: false, shell: Shell::default(), loading: true, up: None, held: None };
-        app.take_win_v();
+        let mut app = App { hwnd, deck, clips, caret: Caret::new(), fonts: None, win_v: false, under: None, shell: Shell::default(), loading: true, up: None, held: None };
+        app.take_win_v(explorer());
+        unsafe { SetTimer(hwnd, NO_WIN_V, 1000, None) };
         Ok(app)
     }
 
-    fn take_win_v(&mut self) {
+    fn take_win_v(&mut self, explorer: u32) {
         self.win_v = keys::take_win_v(self.hwnd);
-        unsafe {
-            // for setup, which runs in another process and has to know
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.win_v as isize);
-            if self.win_v {
-                KillTimer(self.hwnd, NO_WIN_V);
-            } else {
-                SetTimer(self.hwnd, NO_WIN_V, 1000, None);
-            }
-        }
+        self.under = self.win_v.then_some(explorer);
     }
 
-    /// Not at any time. If Explorer still wants Win+V it has to get it now, and not at the
-    /// next logon, when it comes first anyway and nobody would know why.
+    /// Once a second until Win+V is surely ours. If Explorer still wants it, it has to get
+    /// it now, and not at the next logon, when it comes first anyway and nobody would know why.
     fn without_win_v(&mut self) {
-        let mut process = 0;
-        unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut process) };
-        if self.shell.settled(process, Instant::now()) {
-            self.take_win_v();
+        let explorer = explorer();
+        match self.shell.step(explorer, Instant::now(), self.under) {
+            Step::Wait => {}
+            Step::Take => self.take_win_v(explorer),
+            Step::LetGo => {
+                unsafe { UnregisterHotKey(self.hwnd, WIN_V) };
+                (self.win_v, self.under) = (false, None);
+            }
+            Step::Keep => unsafe {
+                self.under = None;
+                KillTimer(self.hwnd, NO_WIN_V);
+                // for setup, which runs in another process and has to know
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 1);
+            },
         }
     }
 
@@ -1030,6 +1067,26 @@ mod tests {
         assert_eq!([at(0, 7), at(2, 7), at(3, 7), at(9, 7)], [false, false, true, true]);
         // it restarts
         assert_eq!([at(10, 0), at(20, 0), at(21, 8), at(23, 8), at(24, 8)], [false, false, false, false, true]);
+    }
+
+    /// While Explorer goes down it lets go of its keys. Taking Win+V in that moment would
+    /// say nothing about the next Explorer.
+    #[test]
+    fn win_v_taken_under_an_explorer_on_its_way_out_is_given_back() {
+        let start = Instant::now();
+        let mut shell = Shell::default();
+        let mut at = |seconds: u64, process: u32, under: Option<u32>| shell.step(process, start + Duration::from_secs(seconds), under);
+        assert_eq!([at(0, 7, None), at(3, 7, None)], [Step::Wait, Step::Take]);
+        // it worked, and a second later that Explorer is gone
+        assert_eq!(at(4, 0, Some(7)), Step::LetGo);
+        // the next one gets its three seconds like any other
+        assert_eq!([at(5, 8, None), at(7, 8, None), at(8, 8, None)], [Step::Wait, Step::Wait, Step::Take]);
+        assert_eq!(at(9, 8, Some(8)), Step::Keep);
+    }
+
+    #[test]
+    fn without_any_explorer_win_v_is_kept() {
+        assert_eq!(Shell::default().step(0, Instant::now(), Some(0)), Step::Keep);
     }
 
     #[test]
