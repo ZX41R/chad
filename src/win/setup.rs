@@ -194,12 +194,12 @@ fn has_win_v() -> bool {
 }
 
 /// A new Explorer moves the focus around for a moment, and that would close the panel.
-/// Waits until it has been in one place for so long.
+/// Waits until it has been in one place for so long. Nobody in front is no place.
 fn calm(front: impl Fn() -> usize, long: Duration) {
     let mut last = (front(), Instant::now());
     wait(10, || {
         let now = front();
-        if now != last.0 {
+        if now != last.0 || now == 0 {
             last = (now, Instant::now());
         }
         last.1.elapsed() >= long
@@ -392,6 +392,14 @@ mod tests {
         // moves every 20 ms for a fifth of a second, then stays
         calm(|| (start.elapsed().as_millis() as usize / 20).min(10), Duration::from_millis(100));
         assert!((290..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+    }
+
+    /// While it moves nobody has it for a moment, and that can take a while.
+    #[test]
+    fn nobody_in_front_is_not_calm() {
+        let start = Instant::now();
+        calm(|| (start.elapsed().as_millis() >= 300) as usize, Duration::from_millis(100));
+        assert!((390..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
     }
 
     /// Windows holds on to the file of a program for a while after it has ended.
