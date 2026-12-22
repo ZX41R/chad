@@ -20,10 +20,16 @@ use std::{
     fs,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{Receiver, channel},
+    },
+    thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree},
+    Foundation::{CloseHandle, FILETIME, LocalFree, WAIT_OBJECT_0},
     Security::Cryptography::{NCRYPT_SILENT_FLAG, NCryptUnprotectSecret},
     System::{RestartManager::*, Threading::*},
     UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
@@ -217,50 +223,90 @@ fn timestamp(list: &str, id: &str) -> Option<u64> {
     u64::try_from(seconds * 1000).ok()
 }
 
-/// Explorer reads DisabledHotkeys when it starts. Asks it to close the way an
-/// installer does, then brings it back. True once there is a desktop again.
-pub fn restart_explorer() -> bool {
-    unsafe {
-        let mut id = 0;
-        GetWindowThreadProcessId(GetShellWindow(), &mut id);
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, id);
-        if process.is_null() {
-            return false;
-        }
-        let mut shell = RM_UNIQUE_PROCESS { dwProcessId: id, ..std::mem::zeroed() };
-        let mut spare = [std::mem::zeroed(); 3];
-        let [exit, kernel, user] = &mut spare;
-        GetProcessTimes(process, &mut shell.ProcessStartTime, exit, kernel, user);
+/// Whether an Explorer that was asked to close has had its time. `asked` is how long ago
+/// that was, `bare` for how long there has been no desktop.
+fn overdue(asked: Duration, bare: Option<Duration>) -> bool {
+    asked > Duration::from_secs(10) || bare.is_some_and(|bare| bare > Duration::from_secs(3))
+}
 
+/// The process behind the desktop, 0 if there is none.
+fn shell() -> u32 {
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut id) };
+    id
+}
+
+/// Restart Manager, on a thread of its own: it can take half a minute to give up on an
+/// Explorer that hangs. Sends whether it has started a new one.
+fn ask_to_close(id: u32, started: FILETIME, ended: Arc<AtomicBool>) -> Receiver<bool> {
+    let (tell, restarted) = channel();
+    thread::spawn(move || unsafe {
         let mut back = false;
         let (mut session, mut key) = (0, [0u16; CCH_RM_SESSION_KEY as usize + 1]);
         if RmStartSession(&mut session, 0, key.as_mut_ptr()) == 0 {
+            let shell = RM_UNIQUE_PROCESS { dwProcessId: id, ProcessStartTime: started };
             RmRegisterResources(session, 0, null(), 1, &shell, 0, null());
             // it looks for what to shut down when asked for the list
             let (mut needed, mut listed, mut reasons) = (0, 0, 0);
             RmGetList(session, &mut needed, &mut listed, null_mut(), &mut reasons);
-            if needed > 0 && RmShutdown(session, 0, None) == 0 {
-                WaitForSingleObject(process, 10_000);
+            if needed > 0 && RmShutdown(session, 0, None) == 0 && !ended.load(Relaxed) {
                 back = RmRestart(session, 0, None) == 0;
             }
             RmEndSession(session);
         }
-        let gone = WaitForSingleObject(process, 0) == 0;
-        CloseHandle(process);
+        let _ = tell.send(back);
+    });
+    restarted
+}
 
-        // nobody gets left without a taskbar. One that is on its way gets time, a second
-        // one would only open a folder window.
-        let (started, patience) = (Instant::now(), if back { 30 } else { 1 });
-        while gone && GetShellWindow().is_null() {
-            if started.elapsed() > Duration::from_secs(patience) {
-                super::launch("explorer.exe");
-                std::thread::sleep(Duration::from_secs(3));
-                break;
+/// Explorer reads DisabledHotkeys when it starts. Asks it to close the way an installer
+/// does, which lets it bring its folder windows back, and ends it if it does not go: one
+/// that takes its taskbar down and then hangs would leave nobody a desktop. True once
+/// there is a new one.
+pub fn restart_explorer() -> bool {
+    let (old, mut patience) = (shell(), 1);
+    unsafe {
+        let process = if old == 0 { null_mut() } else { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, old) };
+        if !process.is_null() {
+            let mut times = [std::mem::zeroed::<FILETIME>(); 4];
+            let [start, exit, kernel, user] = &mut times;
+            GetProcessTimes(process, start, exit, kernel, user);
+            let ended = Arc::new(AtomicBool::new(false));
+            let restarted = ask_to_close(old, times[0], ended.clone());
+
+            let (asked, mut bare, mut left) = (Instant::now(), None::<Instant>, true);
+            while WaitForSingleObject(process, 100) != WAIT_OBJECT_0 {
+                bare = if GetShellWindow().is_null() { bare.or(Some(Instant::now())) } else { None };
+                if overdue(asked.elapsed(), bare.map(|since| since.elapsed())) {
+                    ended.store(true, Relaxed);
+                    TerminateProcess(process, 1);
+                    WaitForSingleObject(process, 5000);
+                    left = false;
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            CloseHandle(process);
+            // Restart Manager brings back one that left by itself, Windows one that was ended
+            let back = restarted.recv_timeout(Duration::from_secs(if left { 15 } else { 2 })).unwrap_or(false);
+            patience = if back { 30 } else { 10 };
         }
-        gone && !GetShellWindow().is_null()
     }
+    // nobody gets left without a taskbar. One that is on its way gets time, a second one
+    // would only open a folder window.
+    let waiting = Instant::now();
+    while shell() == 0 {
+        if waiting.elapsed() > Duration::from_secs(patience) {
+            super::launch("explorer.exe");
+            let launched = Instant::now();
+            while shell() == 0 && launched.elapsed() < Duration::from_secs(30) {
+                thread::sleep(Duration::from_millis(100));
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let now = shell();
+    now != 0 && now != old
 }
 
 #[cfg(test)]
@@ -295,6 +341,14 @@ pub mod tests {
             assert!(root.starts_with("Software\\chad-test-"));
             self.0.delete_key(root.trim_end_matches('\\'));
         }
+    }
+
+    /// An Explorer that takes its taskbar down and then hangs leaves nobody a desktop.
+    #[test]
+    fn an_explorer_that_does_not_go_gets_ten_seconds_and_three_without_its_desktop() {
+        let s = Duration::from_secs;
+        assert!(!overdue(s(2), None) && !overdue(s(9), None) && overdue(s(11), None));
+        assert!(!overdue(s(5), Some(s(2))) && overdue(s(5), Some(s(4))));
     }
 
     #[test]
