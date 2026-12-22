@@ -265,12 +265,9 @@ pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
     }
     if !takeover::pins(pinned).is_empty() {
         let (copy, new) = (home.join("windows-pins"), home.join("windows-pins.new"));
-        // what a move that stopped halfway may have left
-        let _ = fs::remove_dir_all(&new);
-        copy_folder(pinned, &new)?;
-        if same(&copy, &new) {
-            fs::remove_dir_all(&new)?;
-        } else {
+        // one copy of exactly these is enough
+        if !same(pinned, &copy) {
+            copy_folder(pinned, &new)?;
             if copy.exists() {
                 fs::rename(&copy, home.join(format!("windows-pins-{}", now())))?;
             }
@@ -308,23 +305,16 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Whether two folders hold the same files with the same content.
 fn same(a: &Path, b: &Path) -> bool {
-    let list = |dir: &Path| {
-        let (mut files, mut left) = (Vec::new(), vec![PathBuf::new()]);
-        while let Some(part) = left.pop() {
-            for entry in fs::read_dir(dir.join(&part)).ok()?.flatten() {
-                let name = part.join(entry.file_name());
-                if entry.file_type().ok()?.is_dir() {
-                    left.push(name);
-                } else {
-                    let content = fs::read(dir.join(&name)).ok()?;
-                    files.push((name, content));
-                }
-            }
+    // how many files of one are in the other as they are, none if any of them is not
+    fn inside(a: &Path, b: &Path) -> Option<usize> {
+        let mut found = 0;
+        for entry in fs::read_dir(a).ok()?.flatten() {
+            let (from, to) = (entry.path(), b.join(entry.file_name()));
+            found += if entry.file_type().ok()?.is_dir() { inside(&from, &to)? } else { (fs::read(&from).ok()? == fs::read(&to).ok()?).then_some(1)? };
         }
-        files.sort();
-        Some(files)
-    };
-    matches!((list(a), list(b)), (Some(a), Some(b)) if a == b)
+        Some(found)
+    }
+    inside(a, b).is_some_and(|files| inside(b, a) == Some(files))
 }
 
 /// Gives Windows its pins back if it lost them in the meantime.
