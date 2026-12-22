@@ -31,7 +31,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
-    System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, Threading::*},
+    System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, SystemInformation::GetTickCount, Threading::*},
     UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
 };
 
@@ -85,8 +85,12 @@ struct Up {
     hot: Option<Key>,
     pressed: Option<Hit>,
     wheel: i32,
-    /// Win is still down since Win+V, and V was tapped again.
-    riding: bool,
+    /// Since when the panel can be seen. This one and the next are in `GetTickCount` time,
+    /// like the messages.
+    since: u32,
+    /// When Win was last seen down, for as long as it has been since Win+V.
+    riding: Option<u32>,
+    /// V was tapped again in the meantime.
     walked: bool,
     v_down: bool,
 }
@@ -190,7 +194,7 @@ impl App {
         let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
         match msg.message {
             _ if msg.hwnd != self.hwnd => return false,
-            WM_HOTKEY => self.hotkey(w as i32, l as u32 & 0xffff, (l >> 16) as u16),
+            WM_HOTKEY => self.hotkey(w as i32, l as u32 & 0xffff, (l >> 16) as u16, msg.time),
             WM_TIMER if w == NO_WIN_V => self.without_win_v(),
             WM_TIMER => self.tick(),
             WM_PAINT => self.paint(),
@@ -212,11 +216,16 @@ impl App {
         true
     }
 
-    fn hotkey(&mut self, id: i32, mods: u32, vk: u16) {
+    fn hotkey(&mut self, id: i32, mods: u32, vk: u16, time: u32) {
         if id == WIN_V {
+            // the clock starts over after 49 days
+            let after = |then: u32| time.wrapping_sub(then) as i32;
             return match &self.up {
                 None => self.show(),
-                Some(up) if up.riding => self.key(Key::Walk, None),
+                // pressed again because there was nothing to see yet
+                Some(up) if after(up.since) < 0 => {}
+                // nobody lets go of both and presses them again that fast
+                Some(up) if up.riding.is_some_and(|seen| after(seen) < 50) => self.key(Key::Walk, None),
                 Some(_) => self.close(Some(vk)),
             };
         }
@@ -309,9 +318,10 @@ impl App {
             hot: None,
             pressed: None,
             wheel: 0,
-            riding: win_down(),
+            since: 0,
+            riding: None,
             walked: false,
-            v_down: down(VK_V),
+            v_down: false,
         });
         unsafe {
             let line = theme.line.swap_bytes() >> 8;
@@ -321,6 +331,9 @@ impl App {
         self.draw();
         // after the panel is on the screen, nobody is that fast with the next key
         if let Some(up) = &mut self.up {
+            up.since = ticks();
+            up.riding = win_down().then_some(up.since);
+            up.v_down = down(VK_V);
             up.grab.take(up.layout);
         }
         watch_mouse(self.hwnd, true);
@@ -418,10 +431,10 @@ impl App {
         if !front.is_null() && front != up.target {
             return self.close(None);
         }
-        if up.riding && !win_down() {
-            up.riding = false;
+        if up.riding.is_some() {
+            up.riding = win_down().then(ticks);
             // Win was held to walk down the list, letting go picks
-            if let (true, Some(spot)) = (up.walked, up.panel.selected()) {
+            if let (None, true, Some(spot)) = (up.riding, up.walked, up.panel.selected()) {
                 self.paste(spot, false, None);
             }
         }
@@ -625,6 +638,10 @@ unsafe fn is_admin(process: HANDLE) -> Option<bool> {
     }
 }
 
+fn ticks() -> u32 {
+    unsafe { GetTickCount() }
+}
+
 /// Mouse buttons anywhere on the screen, only while the panel is up, to close it on a
 /// click next to it.
 fn watch_mouse(hwnd: HWND, on: bool) {
@@ -748,17 +765,19 @@ mod tests {
             }
         }
 
-        fn press(&mut self, id: i32, mods: u32, vk: u16) {
-            let msg = MSG { hwnd: self.app.hwnd, message: WM_HOTKEY, wParam: id as usize, lParam: (mods | (vk as u32) << 16) as isize, ..unsafe { std::mem::zeroed() } };
+        /// So many milliseconds from now, below zero for one that had to wait its turn.
+        fn press(&mut self, id: i32, mods: u32, vk: u16, ms: i32) {
+            let time = ticks().wrapping_add_signed(ms);
+            let msg = MSG { hwnd: self.app.hwnd, message: WM_HOTKEY, wParam: id as usize, lParam: (mods | (vk as u32) << 16) as isize, time, ..unsafe { std::mem::zeroed() } };
             assert!(self.app.handle(&msg));
         }
 
         fn key(&mut self, vk: u16) {
-            self.press(100, 0, vk);
+            self.press(100, 0, vk, 0);
         }
 
         fn win_v(&mut self) {
-            self.press(WIN_V, MOD_WIN, VK_V);
+            self.press(WIN_V, MOD_WIN, VK_V, 0);
         }
 
         fn visible(&self) -> bool {
@@ -790,6 +809,32 @@ mod tests {
         b.win_v();
         b.key(VK_ESCAPE);
         assert!(!b.visible() && b.app.up.is_none());
+    }
+
+    /// On a slow day nothing happens for a second, and people press it again.
+    #[test]
+    fn a_second_win_v_from_before_the_panel_was_there_does_not_close_it() {
+        let mut b = Bench::new();
+        b.win_v();
+        b.press(WIN_V, MOD_WIN, VK_V, -100);
+        assert!(b.visible());
+        b.win_v();
+        assert!(!b.visible());
+    }
+
+    /// Win could have been let go and pressed again while nobody looked. Then it is not a
+    /// walk, and letting go must not paste.
+    #[test]
+    fn win_v_after_a_gap_closes_the_panel_instead_of_walking() {
+        let mut b = Bench::with(&["old", "new"]);
+        b.board.copy(&[(13, &units("mine"))]);
+        b.until(|app| app.deck.recent.len() == 3);
+        b.win_v();
+        b.app.up.as_mut().unwrap().riding = Some(ticks());
+        b.press(WIN_V, MOD_WIN, VK_V, 200);
+        assert!(!b.visible());
+        b.wait(100);
+        assert_eq!(b.copied(), "mine");
     }
 
     /// Reading 500 cards from a cold hard disk takes seconds.
@@ -921,7 +966,7 @@ mod tests {
     /// Win+V, V again with Win still down, then letting go.
     fn walk(b: &mut Bench) {
         b.win_v();
-        b.app.up.as_mut().unwrap().riding = true;
+        b.app.up.as_mut().unwrap().riding = Some(ticks());
         b.win_v();
         b.app.tick();
         b.wait(150);
