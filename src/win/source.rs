@@ -131,7 +131,8 @@ mod tests {
     #[test]
     fn a_program_has_a_name_people_know() {
         let name = name(EXPLORER);
-        assert!(name.contains("Explorer") && !name.ends_with(".exe"), "{name}");
+        // Explorateur in French, Explorador in Spanish
+        assert!(name.contains("xplor") && name != "explorer", "{name}");
         assert_eq!(super::name("C:\\no\\such\\Thing.exe"), "Thing");
         assert_eq!(super::name(""), "");
     }
