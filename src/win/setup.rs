@@ -3,6 +3,7 @@
 //! Everything chad has is in %LOCALAPPDATA%\chad:
 //!
 //!   chad.exe
+//!   chad.old       the one before, until the next start
 //!   key            wrapped by Windows for this account
 //!   deck, pins     one file per card
 //!   windows-pins   the pins as Windows had them, untouched
@@ -48,6 +49,7 @@ fn run(home: &Path) {
     if !alone("Local\\chad") {
         return;
     }
+    let _ = fs::remove_file(home.join("chad.old"));
     unsafe { RegisterApplicationRestart(wide("run").as_ptr(), RESTART_NO_REBOOT) };
     match safe(home).and_then(|vault| App::new(home, vault)) {
         Ok(app) => app.run(),
@@ -100,7 +102,7 @@ fn start(home: &Path) {
         }
     } else {
         // a running one holds on to its file
-        let updated = if exe == own { Ok(()) } else { quit().and_then(|()| put(&own, &fs::read(&exe)?)) };
+        let updated = if exe == own { Ok(()) } else { quit().and_then(|()| replace(&own, &fs::read(&exe)?)) };
         let up = bring_up(&own);
         if updated.is_ok() {
             list(&hive, &own);
@@ -217,6 +219,16 @@ fn quit() -> io::Result<()> {
     }
 }
 
+/// Puts a new chad.exe in the place of the old one. Windows can hold on to the file for a
+/// while after the program has ended, so the old one goes aside, and away with the next start.
+fn replace(own: &Path, new: &[u8]) -> io::Result<()> {
+    let old = own.with_extension("old");
+    if own.exists() {
+        fs::rename(own, &old)?;
+    }
+    put(own, new).inspect_err(|_| _ = fs::rename(&old, own))
+}
+
 /// Copies the program and the Windows pins, and reads the pins back from the disk to
 /// be sure they made it. Changes nothing outside of `home`.
 pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
@@ -225,7 +237,7 @@ pub fn move_in(home: &Path, exe: &Path, pinned: &Path) -> io::Result<Moved> {
     if exe != own {
         // not fs::copy, that would bring along the mark Windows puts on downloads, and
         // then ask about it at every logon
-        put(&own, &fs::read(exe)?)?;
+        replace(&own, &fs::read(exe)?)?;
     }
     if !takeover::pins(pinned).is_empty() {
         let (copy, new) = (home.join("windows-pins"), home.join("windows-pins.new"));
@@ -311,6 +323,7 @@ mod tests {
         win::takeover::tests::{TEXT, pinned, protect, units},
     };
     use std::fs;
+    use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::*};
 
     const ID: [&str; 2] = ["{00000000-0000-0000-0000-000000000001}", "{00000000-0000-0000-0000-000000000002}"];
 
@@ -357,6 +370,34 @@ mod tests {
         let in_the_way = t.0.join("deck").join(format!("{:012x}.part", 1_790_589_600_000u64));
         fs::create_dir_all(in_the_way).unwrap();
         assert!(move_in(&t.0, &exe, &root).is_err());
+    }
+
+    /// Windows holds on to the file of a program for a while after it has ended.
+    #[test]
+    fn a_program_that_is_still_in_use_can_be_replaced() {
+        let t = Temp::new();
+        let own = t.0.join("chad.exe");
+        fs::copy(env::current_exe().unwrap(), &own).unwrap();
+        let image = unsafe { LoadLibraryExW(wide(&own.display().to_string()).as_ptr(), null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+        assert!(!image.is_null());
+        let done = replace(&own, b"MZ newer");
+        unsafe { FreeLibrary(image) };
+        done.unwrap();
+        assert_eq!(fs::read(&own).unwrap(), b"MZ newer");
+        // the next one finds the leftovers of this one
+        replace(&own, b"MZ newest").unwrap();
+        assert_eq!(fs::read(&own).unwrap(), b"MZ newest");
+    }
+
+    #[test]
+    fn an_update_that_fails_leaves_the_old_program() {
+        let t = Temp::new();
+        let own = t.0.join("chad.exe");
+        fs::write(&own, "MZ old").unwrap();
+        // stands for a full disk
+        fs::create_dir(t.0.join("chad.part")).unwrap();
+        assert!(replace(&own, b"MZ newer").is_err());
+        assert_eq!(fs::read(&own).unwrap(), b"MZ old");
     }
 
     #[test]
