@@ -265,7 +265,8 @@ impl Board {
             (true, None, Some(paths)) => Some(wide(&paths.join("\r\n")).iter().flat_map(|u| u.to_le_bytes()).collect()),
             _ => None,
         };
-        let picture = text.is_none() && list.is_none() && self.shapes().iter().any(|(_, stored)| body.get(stored).is_some());
+        let shapes = self.shapes(&body);
+        let picture = text.is_none() && list.is_none() && shapes.iter().any(|(_, stored)| body.get(stored).is_some());
         // written before the clipboard is touched, it can take a moment
         let file = match picture && plain {
             true => match as_file(&body, &std::env::temp_dir().join("chad")) {
@@ -290,12 +291,12 @@ impl Board {
         let mut done = false;
         if promise {
             // every shape a program may want, each one made when it is asked for
-            for (format, _) in self.shapes() {
-                unsafe { SetClipboardData(format, null_mut()) };
+            for (format, _) in &shapes {
+                unsafe { SetClipboardData(*format, null_mut()) };
             }
             done = true;
         }
-        for (format, data) in body.0.iter().filter(|(format, _)| !promise || self.shapes().iter().all(|(_, shape)| shape != format)) {
+        for (format, data) in body.0.iter().filter(|(format, _)| !promise || shapes.iter().all(|(_, shape)| shape != format)) {
             let format = match format {
                 Format::Number(n) => *n,
                 Format::Name(name) => unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) },
@@ -308,16 +309,23 @@ impl Board {
         done
     }
 
-    /// The shapes of a picture: the clipboard format and what it is stored as.
-    fn shapes(&self) -> [(u32, Format); 3] {
-        [(self.png, Format::Name("PNG".into())), (DIB_V5, Format::Number(DIB_V5)), (DIB, Format::Number(DIB))]
+    /// The shapes a stored picture goes out in: the clipboard format and what it is
+    /// stored as.
+    fn shapes(&self, body: &Body) -> Vec<(u32, Format)> {
+        let (png, long, short) = ((self.png, Format::Name("PNG".into())), (DIB_V5, Format::Number(DIB_V5)), (DIB, Format::Number(DIB)));
+        match body.get(&png.1).is_some() || body.get(&long.1).is_some() {
+            true => vec![png, long, short],
+            // a plain bitmap has nothing see-through in it, and Windows makes the long
+            // kind from it by itself. A PNG of a big one would take most of a second.
+            false => vec![short],
+        }
     }
 
     /// Somebody wants what was promised. The clipboard is open already, by them.
     fn make(&self, format: u32) {
         let Ok(mut owed) = self.owed.try_borrow_mut() else { return };
         let Some(owed) = owed.as_mut() else { return };
-        let Some((_, stored)) = self.shapes().into_iter().find(|(shape, _)| *shape == format) else { return };
+        let Some((_, stored)) = self.shapes(&owed.body).into_iter().find(|(shape, _)| *shape == format) else { return };
         if owed.made.contains(&format) {
             return;
         }
@@ -353,7 +361,8 @@ impl Board {
     fn make_all(&self) {
         let Some(_open) = Open::new(self.hwnd, 12) else { return };
         if unsafe { GetClipboardOwner() } == self.hwnd {
-            self.shapes().iter().for_each(|(format, _)| self.make(*format));
+            let owed = self.owed.borrow().as_ref().map(|owed| self.shapes(&owed.body));
+            owed.into_iter().flatten().for_each(|(format, _)| self.make(format));
         }
     }
 
@@ -627,15 +636,33 @@ mod tests {
         assert!(p.paste(name("HTML Format")).unwrap().starts_with(b"<img src=x>"));
     }
 
+    /// A bitmap that can carry transparency goes out as a PNG too, and on white for the
+    /// programs that would show its see-through parts as black.
     #[test]
-    fn a_pasted_bitmap_is_there_as_a_png_too() {
+    fn a_pasted_bitmap_with_alpha_is_there_as_a_png_and_on_white() {
         let p = Private::new();
         let board = Board::attached(p.hwnd);
-        let solid = [1, 2, 3, 255, 4, 5, 6, 255];
-        let bitmap = crate::dib::plain(2, 1, &solid);
+        let bitmap = crate::dib::with_alpha(2, 1, &TWO);
+        assert!(board.write(Body(vec![(Format::Number(DIB_V5), bitmap.clone())]), false));
+        assert_eq!(crate::win::decode::pixels(&p.paste(name("PNG")).unwrap()), Some((2, 1, TWO.to_vec())));
+        assert!(p.paste(DIB_V5).unwrap().starts_with(&bitmap));
+        assert!(p.paste(DIB).unwrap().starts_with(&crate::dib::plain(2, 1, &TWO)));
+        assert_eq!(board.made(), 3);
+    }
+
+    /// Making a PNG of a big one takes most of a second, and the program that copied it
+    /// never offered one.
+    #[test]
+    fn a_plain_bitmap_goes_back_the_way_it_came_and_nothing_is_added() {
+        let p = Private::new();
+        let board = Board::attached(p.hwnd);
+        let bitmap = crate::dib::plain(2, 1, &[1, 2, 3, 255, 4, 5, 6, 255]);
         assert!(board.write(Body(vec![(Format::Number(DIB), bitmap.clone())]), false));
-        assert_eq!(crate::win::decode::pixels(&p.paste(name("PNG")).unwrap()), Some((2, 1, solid.to_vec())));
+        assert_eq!(p.paste(name("PNG")), None);
         assert!(p.paste(DIB).unwrap().starts_with(&bitmap));
+        // the long kind Windows makes from it by itself
+        assert!(p.paste(DIB_V5).is_some());
+        assert_eq!(board.made(), 1);
     }
 
     /// A screen as a bitmap is 33 MB. Nobody should wait for three of them to get one.

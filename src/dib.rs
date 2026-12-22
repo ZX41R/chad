@@ -175,8 +175,17 @@ fn header(size: u32, w: u32, h: u32, compression: u32) -> Vec<u8> {
 /// Bitmaps start with the bottom row.
 fn rows(out: &mut Vec<u8>, w: u32, bgra: &[u8], pixel: impl Fn(&[u8]) -> [u8; 4]) {
     out.reserve(bgra.len());
+    // nothing see-through means nothing to work out, and that is most pictures
+    let solid = bgra.chunks_exact(4).all(|p| p[3] == 255);
     for row in bgra.chunks_exact((w as usize * 4).max(4)).rev() {
-        row.chunks_exact(4).for_each(|p| out.extend(pixel(p)));
+        let start = out.len();
+        match solid {
+            true => out.extend_from_slice(row),
+            false => {
+                out.resize(start + row.len(), 0);
+                out[start..].chunks_exact_mut(4).zip(row.chunks_exact(4)).for_each(|(to, from)| to.copy_from_slice(&pixel(from)));
+            }
+        }
     }
 }
 
@@ -328,6 +337,21 @@ pub mod tests {
         assert_eq!((d.w, d.h, d.color(0, 0), d.color(2, 0)), (3, 1, 0xffff_0000, WHITE));
         // every pixel says it is solid, for the programs that do look at the fourth byte
         assert_eq!(b[40..], [0, 0, 255, 255, 127, 255, 127, 255, 255, 255, 255, 255]);
+    }
+
+    /// Most pictures have nothing see-through in them, and are big.
+    #[test]
+    fn a_solid_picture_comes_out_the_same_whichever_way_it_is_made() {
+        let solid: Vec<u8> = (0..5 * 3).flat_map(|i| [i as u8, 2 * i as u8, 3 * i as u8, 255]).collect();
+        let mut clear = solid.clone();
+        clear[3] = 254;
+        // one pixel that is not quite solid sends the whole picture down the slow road
+        let (fast, slow) = (plain(5, 3, &solid), plain(5, 3, &clear));
+        assert_eq!(fast[40 + 4 * 5 * 2 + 4..], slow[40 + 4 * 5 * 2 + 4..]);
+        assert_eq!(fast[40..40 + 4 * 5 * 2], slow[40..40 + 4 * 5 * 2]);
+        let (fast, slow) = (super::with_alpha(5, 3, &solid), super::with_alpha(5, 3, &clear));
+        assert_eq!(fast[124..124 + 4 * 5 * 2], slow[124..124 + 4 * 5 * 2]);
+        assert_eq!(Dib::parse(&fast).unwrap().bgra(), solid);
     }
 
     #[test]
