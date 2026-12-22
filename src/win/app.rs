@@ -147,6 +147,15 @@ fn explorer() -> u32 {
     process
 }
 
+/// Whether Win is still down from the press that opened the panel. When that took a
+/// while nobody can tell, it could have been let go and pressed again.
+fn still_held(down: bool, pressed: Option<u32>, shown: u32) -> bool {
+    down && pressed.is_some_and(|at| shown.wrapping_sub(at) < 100)
+}
+
+/// Nobody has seen the panel yet who presses Win+V this soon after it came up.
+const UNSEEN: i32 = 150;
+
 /// What the panel belongs to on the screen. It can get taller while it is up.
 struct Anchor {
     caret: Option<Rect>,
@@ -258,11 +267,12 @@ impl App {
             // the clock starts over after 49 days
             let after = |then: u32| time.wrapping_sub(then) as i32;
             return match &self.up {
-                None => self.show(),
+                None => self.open(Some(time)),
                 // pressed again because there was nothing to see yet
                 Some(up) if after(up.since) < 0 => {}
                 // nobody lets go of both and presses them again that fast
                 Some(up) if up.riding.is_some_and(|seen| after(seen) < 50) => self.key(Key::Walk, None),
+                Some(up) if after(up.since) < UNSEEN => {}
                 Some(_) => self.close(Some(vk)),
             };
         }
@@ -312,6 +322,11 @@ impl App {
     }
 
     pub fn show(&mut self) {
+        self.open(None);
+    }
+
+    /// `pressed` is when Win+V went down, if that is what opens it.
+    fn open(&mut self, pressed: Option<u32>) {
         self.close(None);
         self.held = None;
         let target = unsafe { GetForegroundWindow() };
@@ -369,7 +384,7 @@ impl App {
         // after the panel is on the screen, nobody is that fast with the next key
         if let Some(up) = &mut self.up {
             up.since = ticks();
-            up.riding = win_down().then_some(up.since);
+            up.riding = still_held(win_down(), pressed, up.since).then_some(up.since);
             up.v_down = down(VK_V);
             up.grab.take(up.layout);
         }
@@ -816,6 +831,11 @@ mod tests {
             self.press(WIN_V, MOD_WIN, VK_V, 0);
         }
 
+        /// By somebody who has seen the panel.
+        fn win_v_again(&mut self) {
+            self.press(WIN_V, MOD_WIN, VK_V, 400);
+        }
+
         fn visible(&self) -> bool {
             // IsWindowVisible also asks the desktop, and this one never is
             unsafe { GetWindowLongW(self.app.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
@@ -840,7 +860,7 @@ mod tests {
         assert!(!b.visible());
         b.win_v();
         assert!(b.visible());
-        b.win_v();
+        b.win_v_again();
         assert!(!b.visible());
         b.win_v();
         b.key(VK_ESCAPE);
@@ -854,8 +874,29 @@ mod tests {
         b.win_v();
         b.press(WIN_V, MOD_WIN, VK_V, -100);
         assert!(b.visible());
-        b.win_v();
+        b.win_v_again();
         assert!(!b.visible());
+    }
+
+    /// The second press can also land right after the panel is there at last.
+    #[test]
+    fn a_win_v_nobody_can_have_seen_the_panel_for_does_not_close_it() {
+        let mut b = Bench::new();
+        b.win_v();
+        b.press(WIN_V, MOD_WIN, VK_V, 60);
+        assert!(b.visible());
+        b.win_v_again();
+        assert!(!b.visible());
+    }
+
+    /// After a slow opening Win could have been let go and pressed again, and then the
+    /// next V is not a walk down the list.
+    #[test]
+    fn win_only_counts_as_held_when_the_panel_came_up_fast() {
+        let held = [still_held(true, Some(1000), 1010), still_held(true, Some(1000), 1300), still_held(false, Some(1000), 1010), still_held(true, None, 1010)];
+        assert_eq!(held, [true, false, false, false]);
+        // the clock starts over after 49 days
+        assert!(still_held(true, Some(u32::MAX - 5), 4));
     }
 
     /// The system clock can be behind the newest card, after an hour in Linux.
