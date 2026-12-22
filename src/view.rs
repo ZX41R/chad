@@ -553,7 +553,7 @@ mod tests {
         see(&page, &view(deck, panel, size, inside).draw(&page));
     }
 
-    fn words<'a>(items: &'a [Item]) -> Vec<&'a str> {
+    fn words<'a>(items: &'a [Item<'_>]) -> Vec<&'a str> {
         items.iter().filter_map(|i| if let Item::Text { face, text, .. } = i { (*face != Face::Glyph).then_some(&**text) } else { None }).collect()
     }
 

@@ -40,6 +40,12 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[lints.clippy]
+# window handles are pointers by type only
+not_unsafe_ptr_arg_deref = "allow"
+new_without_default = "allow"
+missing_transmute_annotations = "allow"
+
 [profile.release]
 opt-level = "s"
 lto = true

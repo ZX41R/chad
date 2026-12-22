@@ -227,9 +227,12 @@ fn utf16(bytes: &[u8]) -> String {
 fn paths(bytes: &[u8]) -> Option<Vec<String>> {
     let number = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().unwrap()));
     let (start, unicode) = (number(0)? as usize, number(16)?);
+    if unicode == 0 {
+        return None;
+    }
     let mut rest = bytes.get(start..)?;
     let mut out = Vec::new();
-    while unicode != 0 {
+    loop {
         let path = utf16(rest);
         if path.is_empty() {
             break;

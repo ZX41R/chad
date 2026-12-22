@@ -127,8 +127,8 @@ fn squeeze(data: &[u8]) -> Vec<u8> {
             _ => {
                 // every four codes the steps between them double
                 let extra = (same - 3).ilog2() - 2;
-                symbol(&mut bits, 257 + 4 * extra + (same - 3 >> extra));
-                low_first(&mut bits, same - 3 & (1 << extra) - 1, extra);
+                symbol(&mut bits, 257 + 4 * extra + ((same - 3) >> extra));
+                low_first(&mut bits, (same - 3) & ((1 << extra) - 1), extra);
             }
         }
         high_first(&mut bits, 3, 5);

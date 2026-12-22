@@ -146,7 +146,8 @@ impl Deck {
                     let _ = fs::remove_file(&file);
                 }
                 let Some((slot, at)) = name.strip_suffix(".card").and_then(|n| parse(n, sub == "pins")) else { continue };
-                let Some((head, bytes)) = read_head(&file, &*deck.vault) else { continue };
+                let Some((mut head, bytes)) = read_head(&file, &*deck.vault) else { continue };
+                deck.share_icon(&mut head);
                 let list = if slot == 0 { &mut deck.recent } else { &mut deck.pins };
                 list.push(Card { head, at, slot, bytes });
             }
@@ -180,8 +181,17 @@ impl Deck {
         read_body(&self.path(spot)?, &*self.vault)
     }
 
+    /// Or every card would keep its own copy of the same icon in memory.
+    fn share_icon(&self, head: &mut Head) {
+        let Some(icon) = &mut head.icon else { return };
+        let mut known = self.pins.iter().chain(&self.recent).filter_map(|c| c.head.icon.as_ref());
+        if let Some(same) = known.find(|k| **k == *icon) {
+            *icon = same.clone();
+        }
+    }
+
     /// Puts a card on top. An older copy of the same thing goes, and so does whatever no longer fits.
-    pub fn insert(&mut self, card: Card) {
+    pub fn insert(&mut self, mut card: Card) {
         // one giant clip would push out everything else
         if card.bytes > self.max_bytes / 4 {
             let _ = self.chore(Chore::Remove(path(&self.dir, 0, card.at)));
@@ -192,6 +202,7 @@ impl Deck {
                 let _ = self.remove(Spot::Recent(i));
             }
         }
+        self.share_icon(&mut card.head);
         let place = self.recent.partition_point(|c| c.at > card.at);
         self.recent.insert(place, card);
         while self.recent.len() > 1 && (self.recent.len() > self.max_cards || self.recent.iter().map(|c| c.bytes).sum::<u64>() > self.max_bytes) {
@@ -291,7 +302,10 @@ impl Deck {
 
     fn chore(&self, chore: Chore) -> io::Result<()> {
         match &self.helper {
-            Some(helper) => Ok(helper(chore)),
+            Some(helper) => {
+                helper(chore);
+                Ok(())
+            }
             None => chore.run(),
         }
     }
@@ -317,6 +331,7 @@ fn parse(name: &str, pinned: bool) -> Option<(u32, u64)> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::image::Image;
     use crate::clip::Format;
     use std::{fs, sync::atomic::{AtomicU32, Ordering}};
 
@@ -374,6 +389,21 @@ pub mod tests {
 
     fn files(t: &Temp, sub: &str) -> usize {
         fs::read_dir(t.0.join(sub)).unwrap().count()
+    }
+
+    #[test]
+    fn cards_of_a_program_share_one_icon_in_memory() {
+        let t = Temp::new();
+        let mut d = open(&t);
+        for (i, color) in [0xff00_0001, 0xff00_0002, 0xff00_0001].into_iter().enumerate() {
+            let icon = Some(Arc::new(Image { w: 2, h: 2, px: vec![color; 4] }));
+            let head = Head { icon, ..Head::text(&format!("{i}"), "Code").unwrap() };
+            d.insert(write(&t.0, &Toy, head, &Body::default(), i as u64 + 1).unwrap());
+        }
+        for d in [d, open(&t)] {
+            let icons: Vec<_> = d.recent.iter().map(|c| c.head.icon.clone().unwrap()).collect();
+            assert!(Arc::ptr_eq(&icons[0], &icons[2]) && !Arc::ptr_eq(&icons[0], &icons[1]));
+        }
     }
 
     #[test]
