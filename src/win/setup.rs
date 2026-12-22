@@ -100,6 +100,7 @@ fn start(home: &Path) {
             tell("That didn't work", "Something else holds on to Win+V, maybe another clipboard program.\n\nEverything is back the way it was.");
             return;
         }
+        calm(|| unsafe { GetForegroundWindow() } as usize, Duration::from_secs(1));
     } else {
         // a running one holds on to its file
         let updated = if exe == own { Ok(()) } else { quit().and_then(|()| replace(&own, &fs::read(&exe)?)) };
@@ -192,8 +193,21 @@ fn has_win_v() -> bool {
     unsafe { GetWindowLongPtrW(find(), GWLP_USERDATA) == 1 }
 }
 
+/// A new Explorer moves the focus around for a moment, and that would close the panel.
+/// Waits until it has been in one place for so long.
+fn calm(front: impl Fn() -> usize, long: Duration) {
+    let mut last = (front(), Instant::now());
+    wait(10, || {
+        let now = front();
+        if now != last.0 {
+            last = (now, Instant::now());
+        }
+        last.1.elapsed() >= long
+    });
+}
+
 /// Whether it happened in time.
-fn wait(seconds: u64, done: impl Fn() -> bool) -> bool {
+fn wait(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
     while !done() {
         if started.elapsed() > Duration::from_secs(seconds) {
@@ -370,6 +384,14 @@ mod tests {
         let in_the_way = t.0.join("deck").join(format!("{:012x}.part", 1_790_589_600_000u64));
         fs::create_dir_all(in_the_way).unwrap();
         assert!(move_in(&t.0, &exe, &root).is_err());
+    }
+
+    #[test]
+    fn the_panel_does_not_come_up_while_the_focus_still_moves() {
+        let start = Instant::now();
+        // moves every 20 ms for a fifth of a second, then stays
+        calm(|| (start.elapsed().as_millis() as usize / 20).min(10), Duration::from_millis(100));
+        assert!((290..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
     }
 
     /// Windows holds on to the file of a program for a while after it has ended.
