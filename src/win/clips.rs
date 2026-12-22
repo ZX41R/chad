@@ -3,7 +3,7 @@
 
 use super::{
     board::{Board, picture_of, text_of},
-    clock,
+    clock, clock_after,
     ink::Fonts,
     keys,
     source::program,
@@ -148,7 +148,11 @@ impl Worker {
     fn run(self, jobs: &Receiver<Job>) {
         // the panel is up and running by now
         match read(&self.dir, &*self.vault) {
-            Ok(cards) => self.say(News::Deck(cards)),
+            Ok(cards) => {
+                // or what is on the clipboard now could end up below them
+                cards.iter().for_each(|card| clock_after(card.at));
+                self.say(News::Deck(cards));
+            }
             Err(e) => {
                 self.say(News::Deck(Vec::new()));
                 self.say(News::Note(refused(&e)));

@@ -6,7 +6,7 @@
 use super::{
     caret::Caret,
     clips::{Clips, Job, News},
-    clock, clock_after,
+    clock,
     ink::{Fonts, Ink},
     keys::{self, Grab, WIN_V, down, win_down},
     now,
@@ -379,7 +379,6 @@ impl App {
         while let Ok(news) = self.clips.news.try_recv() {
             match news {
                 News::Deck(cards) => {
-                    cards.iter().for_each(|card| clock_after(card.at));
                     // the only thing that can fail is sorting out two pins in one slot
                     let _ = self.deck.fill(cards);
                     self.loading = false;
@@ -820,6 +819,21 @@ mod tests {
         assert!(b.visible());
         b.win_v();
         assert!(!b.visible());
+    }
+
+    /// The system clock can be behind the newest card, after an hour in Linux.
+    #[test]
+    fn a_clip_from_before_the_start_goes_on_top_whatever_the_clock_says() {
+        let temp = Temp::new();
+        let mut deck = crate::deck::tests::open(&temp);
+        add(&mut deck, &temp, "newest on disk", crate::win::now() + 5000);
+        let board = Private::new();
+        board.copy(&[(13, &units("copied before the start"))]);
+        let mut b = Bench { app: App::new(&temp.0, Arc::new(Toy)).unwrap(), temp, board };
+        // the other thread is done long before anybody here looks
+        sleep(Duration::from_millis(200));
+        b.until(|app| app.deck.recent.len() == 2);
+        assert_eq!(b.lines(), ["copied before the start", "newest on disk"]);
     }
 
     /// Win could have been let go and pressed again while nobody looked. Then it is not a
