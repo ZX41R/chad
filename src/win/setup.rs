@@ -14,7 +14,7 @@ use super::{
     launch, now,
     registry::Hive,
     seal::Safe,
-    takeover::{self, Moved, claim, claimed, count, give_back, import, restart_explorer, windows_pins},
+    takeover::{self, Moved, claim, claimed, count, give_back, import, list, restart_explorer, windows_pins},
     wide,
 };
 use crate::{
@@ -102,10 +102,13 @@ fn start(home: &Path) {
         // a running one holds on to its file
         let updated = if exe == own { Ok(()) } else { quit().and_then(|()| put(&own, &fs::read(&exe)?)) };
         let up = bring_up(&own);
+        if updated.is_ok() {
+            list(&hive, &own);
+        }
         if let Err(e) = updated {
             tell("The update didn't work", &format!("{e}\n\nThe one you had is still in place."));
         } else if !up {
-            tell("chad doesn't start", "Something stops it, maybe the antivirus.\n\nWin+R, chad undo gives Win+V back to Windows.");
+            tell("chad doesn't start", "Something stops it, maybe the antivirus.\n\nTo give Win+V back to Windows, uninstall chad in Settings.");
         }
     }
     poke(SHOW);
@@ -164,7 +167,7 @@ fn welcome(found: Moved) -> String {
     format!(
         "{pins}{lost}{then} Windows clipboard history goes off.\n\n\
         Explorer restarts once. Folder windows close and running file copies stop.\n\n\
-        To go back later: Win+R, chad undo"
+        To go back later, uninstall chad in Settings."
     )
 }
 

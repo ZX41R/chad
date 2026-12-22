@@ -6,6 +6,7 @@
 //!   Windows\CurrentVersion\Explorer\Advanced  DisabledHotkeys gets a V
 //!   Windows\CurrentVersion\Run                chad
 //!   Windows\CurrentVersion\App Paths          chad.exe, so that win+r finds it
+//!   Windows\CurrentVersion\Uninstall          chad, so that it is in the settings
 //!
 //! What was there before is kept in Software\chad until `give_back`.
 
@@ -32,14 +33,16 @@ const CLIPBOARD: &str = "Software\\Microsoft\\Clipboard";
 const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const PATHS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chad.exe";
+const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\chad";
 const OURS: &str = "Software\\chad";
 const HISTORY: &str = "EnableClipboardHistory";
 const HOTKEYS: &str = "DisabledHotkeys";
 /// Stands for a value that did not exist.
 const ABSENT: u32 = 2;
 
+/// As long as it is in the settings it can be uninstalled, even when the old values are lost.
 pub fn claimed(hive: &Hive) -> bool {
-    hive.number(OURS, "saved").is_some()
+    hive.number(OURS, "saved").is_some() || hive.text(UNINSTALL, "UninstallString").is_some()
 }
 
 /// Turns the Windows history off, frees Win+V and starts chad at logon.
@@ -55,15 +58,29 @@ pub fn claim(hive: &Hive, exe: &Path) -> bool {
     let hotkeys = hotkeys.unwrap_or_default();
     let free = has_v(&hotkeys) || hive.set_text(ADVANCED, HOTKEYS, &format!("{hotkeys}V"));
     let run = hive.set_text(RUN, "chad", &format!("\"{}\" run", exe.display()));
-    hive.set_text(PATHS, "", &exe.display().to_string());
+    list(hive, exe);
     free && run && hive.set_number(CLIPBOARD, HISTORY, 0)
+}
+
+/// Puts chad where Windows looks for programs, and this version of it.
+pub fn list(hive: &Hive, exe: &Path) {
+    let exe = exe.display().to_string();
+    hive.set_text(PATHS, "", &exe);
+    for (name, value) in [("DisplayName", "chad"), ("DisplayVersion", env!("CARGO_PKG_VERSION")), ("DisplayIcon", &exe), ("UninstallString", &format!("\"{exe}\" undo"))] {
+        hive.set_text(UNINSTALL, name, value);
+    }
+    for button in ["NoModify", "NoRepair"] {
+        hive.set_number(UNINSTALL, button, 1);
+    }
 }
 
 /// Puts everything back the way `claim` found it.
 pub fn give_back(hive: &Hive) {
+    let ours = claimed(hive);
     hive.delete(RUN, "chad");
     hive.delete_key(PATHS);
-    if !claimed(hive) {
+    hive.delete_key(UNINSTALL);
+    if !ours {
         return;
     }
     match hive.number(OURS, HISTORY) {
@@ -290,6 +307,48 @@ pub mod tests {
         assert_eq!(s.0.text(RUN, "chad").as_deref(), Some("\"C:\\x y\\chad.exe\" run"));
         // for win+r, chad undo
         assert_eq!(s.0.text(PATHS, "").as_deref(), Some("C:\\x y\\chad.exe"));
+    }
+
+    /// That is where people look when they want to get rid of something.
+    #[test]
+    fn it_can_be_uninstalled_in_the_settings() {
+        let s = Scratch::new("uninstall");
+        let entry = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\chad";
+        assert!(claim(&s.0, Path::new("C:\\x y\\chad.exe")));
+        assert_eq!(s.0.text(entry, "DisplayName").as_deref(), Some("chad"));
+        assert_eq!(s.0.text(entry, "UninstallString").as_deref(), Some("\"C:\\x y\\chad.exe\" undo"));
+        assert_eq!(s.0.text(entry, "DisplayIcon").as_deref(), Some("C:\\x y\\chad.exe"));
+        assert_eq!(s.0.text(entry, "DisplayVersion").as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        // or there would be buttons that do nothing
+        assert_eq!((s.0.number(entry, "NoModify"), s.0.number(entry, "NoRepair")), (Some(1), Some(1)));
+        give_back(&s.0);
+        assert_eq!(s.0.text(entry, "DisplayName"), None);
+    }
+
+    #[test]
+    fn the_settings_show_the_new_version_after_an_update() {
+        let s = Scratch::new("update");
+        let entry = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\chad";
+        claim(&s.0, Path::new("C:\\chad.exe"));
+        s.0.set_text(entry, "DisplayVersion", "0.0.1");
+        list(&s.0, Path::new("C:\\chad.exe"));
+        assert_eq!(s.0.text(entry, "DisplayVersion").as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    /// Something that cleans up the registry may take that key away.
+    #[test]
+    fn it_can_be_uninstalled_even_when_the_old_values_are_lost() {
+        let s = Scratch::new("cleaned");
+        s.0.set_number(CLIPBOARD, "EnableClipboardHistory", 1);
+        claim(&s.0, Path::new("C:\\chad.exe"));
+        s.0.delete_key("Software\\chad");
+        assert!(claimed(&s.0));
+        // and an update must not take our values for the old ones
+        claim(&s.0, Path::new("C:\\chad.exe"));
+        give_back(&s.0);
+        assert_eq!(s.0.number(CLIPBOARD, "EnableClipboardHistory"), None);
+        assert_eq!(s.0.text(ADVANCED, "DisabledHotkeys"), None);
+        assert!(!claimed(&s.0));
     }
 
     #[test]
