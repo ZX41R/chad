@@ -15,7 +15,7 @@ use crate::{
     canvas::Canvas,
     deck::{Deck, Spot, Vault},
     panel::{Act, Key, Panel},
-    place::{Rect, place},
+    place::{Rect, beside, place},
     view::{self, Hit, Inside, Page, Size},
 };
 use std::{
@@ -29,7 +29,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
-    System::{LibraryLoader::GetModuleHandleW, Threading::*},
+    System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, Threading::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
 };
 
@@ -191,16 +191,17 @@ impl App {
         let grab = Grab::new(self.hwnd, layout);
 
         let (window, mut screen) = around(target);
-        let caret = if target.is_null() { None } else { self.caret.find(target, window, screen.dpi) };
+        let covered = covers_us(target);
+        let caret = if target.is_null() || covered { None } else { self.caret.find(target, window, screen.dpi) };
         if let Some(c) = caret {
             screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
         }
         let (size, work) = (Size::new(screen.dpi), screen.work);
         let (gap, tall) = (size.ch / 2, work.bottom - work.top);
-        let beside = |c: Rect| (work.bottom - c.bottom).max(c.top - work.top) - 2 * gap;
-        let h = view::height(&self.deck, &size, caret.map_or(tall * 4 / 5, beside).max(tall / 2));
+        let free = |c: Rect| (work.bottom - c.bottom).max(c.top - work.top) - 2 * gap;
+        let h = view::height(&self.deck, &size, caret.map_or(tall * 4 / 5, free).max(tall / 2));
         let w = size.w;
-        let (x, y) = place(caret, window, work, (w, h), gap);
+        let (x, y) = if covered { beside(window, work, (w, h)) } else { place(caret, window, work, (w, h), gap) };
 
         let Some(ink) = Ink::new(w, h, &size) else { return };
         let mut panel = Panel::open(&self.deck);
@@ -303,7 +304,9 @@ impl App {
             return;
         };
         up.v_down &= down(VK_V);
-        if unsafe { GetForegroundWindow() } != up.target {
+        // there is none at all for a moment while the focus moves
+        let front = unsafe { GetForegroundWindow() };
+        if !front.is_null() && front != up.target {
             return self.close(None);
         }
         if up.riding && !win_down() {
@@ -444,6 +447,19 @@ fn around(target: HWND) -> (Rect, Screen) {
         }
         (rect(r), Screen::at(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)))
     }
+}
+
+/// Start and search live in a layer above all normal windows, topmost or not. The call
+/// that tells is not documented, but has been there since Windows 8.
+fn covers_us(target: HWND) -> bool {
+    type GetWindowBand = unsafe extern "system" fn(HWND, *mut u32) -> i32;
+    let mut band = 1;
+    unsafe {
+        if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32").as_ptr()), c"GetWindowBand".as_ptr() as _) {
+            std::mem::transmute::<_, GetWindowBand>(f)(target, &mut band);
+        }
+    }
+    band > 1
 }
 
 /// Windows does not let a normal program type into one that runs as admin.

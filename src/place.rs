@@ -21,6 +21,12 @@ pub fn place(caret: Option<Rect>, window: Rect, work: Rect, (w, h): (i32, i32), 
     (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top))
 }
 
+/// Next to a window that would cover the panel, like Start. On the left, so that what
+/// may still end up under it is the far end of the lines.
+pub fn beside(window: Rect, work: Rect, (_, h): (i32, i32)) -> (i32, i32) {
+    (work.left, (window.bottom - h).clamp(work.top, (work.bottom - h).max(work.top)))
+}
+
 /// Some programs report a caret that cannot be one.
 pub fn believable(caret: Rect, window: Rect) -> bool {
     (1..=200).contains(&(caret.bottom - caret.top))
@@ -75,6 +81,14 @@ mod tests {
         let second = rect(-1920, 0, 0, 1032);
         let (x, _) = place(Some(rect(-1000, 50, -999, 70)), second, second, SIZE, 8);
         assert_eq!(x, -1000);
+    }
+
+    /// Start with its search box on a 1920 screen.
+    #[test]
+    fn next_to_start_it_hugs_the_left_edge() {
+        assert_eq!(beside(rect(531, 142, 1389, 1032), WORK, SIZE), (0, 1032 - 577));
+        let second = rect(-1920, 0, 0, 1032);
+        assert_eq!(beside(rect(-1389, 142, -531, 400), second, SIZE), (-1920, 0));
     }
 
     #[test]

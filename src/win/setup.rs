@@ -134,7 +134,7 @@ fn welcome(found: Moved) -> Notice {
     text.push("Then the Windows clipboard history goes off.".into());
     text.push("Explorer restarts once. Folder windows close, running copies stop.".into());
     text.push(String::new());
-    text.push("chad undo puts it all back.".into());
+    text.push("Win+R, chad undo, puts it all back.".into());
     Notice { title: "CHAD TAKES OVER WIN+V", lines: text, yes: "enter do it", no: "esc leave it" }
 }
 

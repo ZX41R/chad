@@ -1,10 +1,11 @@
 //! Takes over from the Windows clipboard history, and gives it back.
 //!
-//! Three values under HKEY_CURRENT_USER do it:
+//! Under HKEY_CURRENT_USER\Software\Microsoft:
 //!
-//!   Software\Microsoft\Clipboard                               EnableClipboardHistory = 0
-//!   Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced  DisabledHotkeys gets a V
-//!   Software\Microsoft\Windows\CurrentVersion\Run              chad
+//!   Clipboard                                  EnableClipboardHistory = 0
+//!   Windows\CurrentVersion\Explorer\Advanced  DisabledHotkeys gets a V
+//!   Windows\CurrentVersion\Run                chad
+//!   Windows\CurrentVersion\App Paths          chad.exe, so that win+r finds it
 //!
 //! What was there before is kept in Software\chad until `give_back`.
 
@@ -32,6 +33,7 @@ use windows_sys::Win32::{
 const CLIPBOARD: &str = "Software\\Microsoft\\Clipboard";
 const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const PATHS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chad.exe";
 const OURS: &str = "Software\\chad";
 const HISTORY: &str = "EnableClipboardHistory";
 const HOTKEYS: &str = "DisabledHotkeys";
@@ -55,12 +57,14 @@ pub fn claim(hive: &Hive, exe: &Path) -> bool {
     let hotkeys = hotkeys.unwrap_or_default();
     let free = has_v(&hotkeys) || hive.set_text(ADVANCED, HOTKEYS, &format!("{hotkeys}V"));
     let run = hive.set_text(RUN, "chad", &format!("\"{}\" run", exe.display()));
+    hive.set_text(PATHS, "", &exe.display().to_string());
     free && run && hive.set_number(CLIPBOARD, HISTORY, 0)
 }
 
 /// Puts everything back the way `claim` found it.
 pub fn give_back(hive: &Hive) {
     hive.delete(RUN, "chad");
+    hive.delete_key(PATHS);
     if !claimed(hive) {
         return;
     }
@@ -284,6 +288,8 @@ pub mod tests {
         assert_eq!(s.0.number(CLIPBOARD, "EnableClipboardHistory"), Some(0));
         assert_eq!(s.0.text(ADVANCED, "DisabledHotkeys").as_deref(), Some("V"));
         assert_eq!(s.0.text(RUN, "chad").as_deref(), Some("\"C:\\x y\\chad.exe\" run"));
+        // for win+r, chad undo
+        assert_eq!(s.0.text(PATHS, "").as_deref(), Some("C:\\x y\\chad.exe"));
     }
 
     #[test]
@@ -298,6 +304,7 @@ pub mod tests {
         assert_eq!(s.0.text(ADVANCED, "DisabledHotkeys"), None);
         assert_eq!(s.0.text(RUN, "chad"), None);
         assert_eq!(s.0.number("Software\\chad", "saved"), None);
+        assert_eq!(s.0.text(PATHS, ""), None);
     }
 
     #[test]
