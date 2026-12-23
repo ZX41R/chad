@@ -13,6 +13,9 @@ use std::borrow::Cow;
 /// Pins with a function key. An XT keyboard had ten.
 pub const KEYS: usize = 10;
 
+/// On the button that pastes a text without its formatting.
+const PLAIN: &str = "Aa";
+
 /// Colours as 0xRRGGBB, the ones Windows has for its own menus.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -77,6 +80,8 @@ pub struct Size {
 pub struct Row {
     pub spot: Spot,
     pub at: Rect,
+    /// The button for pasting without formatting. Only text has one.
+    pub plain: Option<Rect>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -101,6 +106,8 @@ pub enum Inside {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     Card(Spot),
+    /// The plain text button of that card.
+    Plain(Spot),
     Key(Key),
 }
 
@@ -110,8 +117,8 @@ pub struct View<'a> {
     pub size: &'a Size,
     pub theme: &'a Theme,
     pub inside: &'a Inside,
-    /// The hint under the mouse.
-    pub hot: Option<Key>,
+    /// What is under the mouse. Buttons light up.
+    pub hot: Option<Hit>,
     pub now: u64,
     pub ruler: &'a Ruler<'a>,
     /// The cards are not there yet.
@@ -162,6 +169,12 @@ impl Size {
         if card.head.thumb.is_some() { self.thumb() + self.px(10) } else { self.row() }
     }
 
+    /// The plain text button in a row, left of its key.
+    fn plain(&self, row: Rect, ruler: &Ruler) -> Rect {
+        let (w, h) = (ruler(Face::Text, PLAIN) + 2 * self.px(6), self.px(24));
+        Rect::new(self.w - self.text() - w, row.top + (row.h() - h) / 2, w, h)
+    }
+
     /// Room for a line between two groups.
     fn split(&self) -> i32 {
         self.px(9)
@@ -209,12 +222,17 @@ pub fn page(panel: &mut Panel, deck: &Deck, size: &Size, h: i32, ruler: &Ruler) 
     let mut page = Page { h, rows: Vec::new(), lines: vec![foot + half], bars: Vec::new(), hints: hints(panel, size, h, ruler) };
 
     if let (true, Some(spot)) = (panel.look, panel.selected()) {
-        page.rows.push(Row { spot, at: Rect::new(0, y, size.w, size.row()) });
+        page.rows.push(Row { spot, at: Rect::new(0, y, size.w, size.row()), plain: None });
         page.lines.push(y + size.row() + half);
         panel.page = (size.inside(h).h() / size.line()).max(1) as usize;
         return page;
     }
 
+    let row = |spot: Spot, y: i32, h: i32| {
+        let at = Rect::new(0, y, size.w, h);
+        let text = deck.get(spot).is_some_and(|c| c.head.kind == Kind::Text);
+        Row { spot, at, plain: text.then(|| size.plain(at, ruler)) }
+    };
     let (pins, sel) = (panel.pins.len(), panel.sel);
     if pins > 0 {
         let shown = size.pins_shown(deck, h).min(pins);
@@ -226,7 +244,7 @@ pub fn page(panel: &mut Panel, deck: &Deck, size: &Size, h: i32, ruler: &Ruler) 
         let tall = |rows: usize| rows as i32 * size.row();
         page.bars.extend(bar(size, (y, y + tall(shown)), tall(*top), tall(shown), tall(pins)));
         for i in &panel.pins[*top..*top + shown] {
-            page.rows.push(Row { spot: Spot::Pin(*i), at: Rect::new(0, y, size.w, size.row()) });
+            page.rows.push(row(Spot::Pin(*i), y, size.row()));
             y += size.row();
         }
         if !panel.recent.is_empty() {
@@ -242,7 +260,7 @@ pub fn page(panel: &mut Panel, deck: &Deck, size: &Size, h: i32, ruler: &Ruler) 
         if y + h > foot {
             break;
         }
-        page.rows.push(Row { spot: Spot::Recent(*i), at: Rect::new(0, y, size.w, *h) });
+        page.rows.push(row(Spot::Recent(*i), y, *h));
         y += h;
     }
     page.bars.extend(bar(size, (start, foot), tall[..panel.top.1].iter().sum(), y - start, tall.iter().sum()));
@@ -304,7 +322,10 @@ pub fn clamp_look(panel: &mut Panel, inside: &Inside) {
 }
 
 pub fn hit(page: &Page, x: i32, y: i32) -> Option<Hit> {
-    let row = page.rows.iter().find(|r| r.at.has(x, y)).map(|r| Hit::Card(r.spot));
+    let row = page.rows.iter().find(|r| r.at.has(x, y)).map(|r| match r.plain {
+        Some(plain) if plain.has(x, y) => Hit::Plain(r.spot),
+        _ => Hit::Card(r.spot),
+    });
     row.or_else(|| page.hints.iter().find(|h| h.0.has(x, y)).map(|h| Hit::Key(h.2)))
 }
 
@@ -363,6 +384,18 @@ impl<'a> View<'a> {
         if !key.is_empty() {
             out.push(text(Rect { left: end, right, ..at }, Face::Small, dim, Side::Right, key));
         }
+        let hovered = matches!(self.hot, Some(Hit::Card(s) | Hit::Plain(s)) if s == row.spot);
+        let end = row.plain.filter(|_| hovered).map_or(end, |at| {
+            let hot = self.hot == Some(Hit::Plain(row.spot));
+            if hot {
+                let side = size.px(24);
+                let square = Rect::new(at.left + (at.w() - side) / 2, at.top + (at.h() - side) / 2, side, side);
+                let background = if picked { theme.pick } else { theme.back };
+                out.push(Item::Round(square, size.px(5) as f32, crate::image::mix(background, ink, 26)));
+            }
+            out.push(text(at, Face::Text, if hot { ink } else { dim }, Side::Middle, PLAIN));
+            at.left - size.px(8)
+        });
         let line = Rect { left: size.text(), right: end, ..at };
         let Some(thumb) = &card.head.thumb else {
             return out.push(text(line, Face::Text, ink, Side::Left, &*card.head.line));
@@ -445,7 +478,7 @@ impl<'a> View<'a> {
 
         let mut end = right;
         for (at, label, key) in &page.hints {
-            let hot = self.hot == Some(*key);
+            let hot = self.hot == Some(Hit::Key(*key));
             if hot {
                 out.push(Item::Round(*at, size.px(4) as f32, theme.pick));
             }
@@ -670,6 +703,115 @@ mod tests {
             assert_eq!(hit(&page, s.w / 2, r.at.bottom - 1), Some(Hit::Card(r.spot)));
         }
         assert_eq!((hit(&page, s.w / 2, 1), hit(&page, s.w / 2, h - 1), hit(&page, -5, page.rows[0].at.top)), (None, None, None));
+    }
+
+    /// Pins, recent clips and what a search finds, with a picture and files in between.
+    #[test]
+    fn every_text_and_nothing_else_has_a_plain_text_button() {
+        let t = Temp::new();
+        let mut d = deck(&t, 2, 5);
+        d.insert(write(&t.0, &Toy, Head::files(&["C:\\recent".into()], "").unwrap(), &Body::default(), 5000).unwrap());
+        // a picture that is pinned
+        d.pin(1).unwrap();
+        for (dpi, search) in DPI.into_iter().flat_map(|dpi| [(dpi, false), (dpi, true)]) {
+            let s = Size::new(dpi);
+            let mut p = Panel::open(&d);
+            for c in if search { "recent" } else { "" }.chars() {
+                p.key(Key::Char(c, c), &d);
+            }
+            shot(&d, &mut p, &s, s.px(640), &Inside::Loading, |page, items| {
+                let kind = |r: &Row| d.get(r.spot).unwrap().head.kind;
+                assert!(page.rows.iter().any(|r| kind(r) == Kind::Files) && page.rows.iter().any(|r| kind(r) == Kind::Text));
+                assert!(search || page.rows.iter().any(|r| r.spot == Spot::Pin(2) && kind(r) == Kind::Image));
+                assert!(page.rows.iter().all(|r| r.plain.is_some() == (kind(r) == Kind::Text)), "{dpi} {search}");
+                assert!(!words(items).contains(&PLAIN));
+            });
+        }
+    }
+
+    #[test]
+    fn the_plain_text_button_is_between_the_text_and_the_key() {
+        let t = Temp::new();
+        let d = deck(&t, 1, 3);
+        for dpi in DPI {
+            let s = Size::new(dpi);
+            let mut panel = Panel::open(&d);
+            let page = page(&mut panel, &d, &s, height(&d, false, &s, s.px(640)), &six);
+            let idle = view(&d, &panel, &s, &Inside::Loading).draw(&page);
+            for (row, (line, key)) in page.rows.iter().zip([("pin 0", "F1"), ("recent 2", "1"), ("recent 1", "2"), ("recent 0", "3")]) {
+                let items = &View { hot: Some(Hit::Card(row.spot)), ..view(&d, &panel, &s, &Inside::Loading) }.draw(&page);
+                let at = row.plain.unwrap();
+                assert_eq!(text(items, PLAIN).0, at);
+                assert_eq!(text(&idle, line).0.right, text(items, key).0.left);
+                assert!(text(items, line).0.right < at.left && at.right <= text(items, key).0.left, "{dpi} {line}");
+                assert!(at.top > row.at.top && at.bottom < row.at.bottom && at.w() == six(Face::Text, PLAIN) + 2 * s.px(6), "{dpi} {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_plain_text_button_is_not_one_on_the_card() {
+        let t = Temp::new();
+        let d = deck(&t, 2, 3);
+        let s = Size::new(144);
+        let page = page(&mut Panel::open(&d), &d, &s, height(&d, false, &s, 900), &six);
+        for r in &page.rows {
+            let (at, card, plain) = (r.plain.unwrap(), Some(Hit::Card(r.spot)), Some(Hit::Plain(r.spot)));
+            assert_eq!([hit(&page, at.left, at.top), hit(&page, at.right - 1, at.bottom - 1)], [plain; 2]);
+            assert_eq!([hit(&page, at.left - 1, at.top), hit(&page, at.right, at.top), hit(&page, at.left, at.top - 1), hit(&page, at.left, at.bottom)], [card; 4]);
+        }
+    }
+
+    #[test]
+    fn only_hovering_aa_draws_a_rounded_square() {
+        let t = Temp::new();
+        let d = deck(&t, 0, 1);
+        for dpi in DPI {
+            let s = Size::new(dpi);
+            let mut p = Panel::open(&d);
+            let page = page(&mut p, &d, &s, height(&d, false, &s, s.px(640)), &six);
+            let spot = page.rows[0].spot;
+            for theme in [DARK, LIGHT] {
+                let draw = |hot| View { hot: Some(hot), theme: &theme, ..view(&d, &p, &s, &Inside::Loading) }.draw(&page);
+                let row = draw(Hit::Card(spot));
+                let hovered = draw(Hit::Plain(spot));
+                let glyph = text(&row, PLAIN).0;
+                assert_eq!(text(&hovered, PLAIN).0, glyph);
+                let square = |item: &Item| matches!(item, Item::Round(at, radius, color)
+                    if at.w() == at.h() && at.w() == s.px(24) && *radius > 0.0 && *color != theme.pick
+                    && at.has(glyph.left + glyph.w() / 2, glyph.top + glyph.h() / 2));
+                assert!(!row.iter().any(square));
+                assert_eq!(hovered.iter().filter(|item| square(item)).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_plain_text_button_under_the_mouse_lights_up() {
+        let t = Temp::new();
+        let d = deck(&t, 1, 2);
+        let (mut p, s) = (Panel::open(&d), Size::new(96));
+        let page = page(&mut p, &d, &s, height(&d, false, &s, 640), &six);
+        for theme in [DARK, LIGHT] {
+            let colors = |hot| -> Vec<u32> {
+                let items = View { hot, theme: &theme, ..view(&d, &p, &s, &Inside::Loading) }.draw(&page);
+                items.iter().filter_map(|i| if let Item::Text { color, text, .. } = i { (text == PLAIN).then_some(*color) } else { None }).collect()
+            };
+            assert!(colors(None).is_empty());
+            assert_eq!(colors(Some(Hit::Card(Spot::Recent(0)))), [theme.dim]);
+            assert_eq!(colors(Some(Hit::Plain(Spot::Recent(0)))), [theme.ink]);
+        }
+    }
+
+    #[test]
+    fn looking_inside_has_no_plain_text_button() {
+        let t = Temp::new();
+        let d = deck(&t, 0, 1);
+        let mut p = Panel::open(&d);
+        p.key(Key::Right, &d);
+        shot(&d, &mut p, &Size::new(96), 640, &Inside::Loading, |page, items| {
+            assert!(page.rows[0].plain.is_none() && !words(items).contains(&PLAIN));
+        });
     }
 
     #[test]

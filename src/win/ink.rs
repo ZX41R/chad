@@ -119,6 +119,15 @@ pub struct Ink {
 }
 
 impl Ink {
+    pub fn popup(&self, hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) -> bool {
+        use windows_sys::Win32::{Foundation::{POINT, SIZE}, UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_OPAQUE}};
+        let size = SIZE { cx: self.w, cy: self.h };
+        unsafe {
+            UpdateLayeredWindow(hwnd, null_mut(), &POINT { x, y }, &size, self.dc, &POINT { x: 0, y: 0 },
+                0, std::ptr::null(), ULW_OPAQUE) != 0
+        }
+    }
+
     pub fn new(w: i32, h: i32) -> Option<Ink> {
         let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
         info.bmiHeader = BITMAPINFOHEADER {

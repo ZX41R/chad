@@ -48,7 +48,9 @@ Don't like it? Settings, Installed apps, chad, Uninstall. Windows gets Win+V and
     del              remove, twice for a pin
     shift+del twice  clear everything that isn't pinned
 
-Hold win and tap v to walk down the list, let go to paste. The mouse works too.
+Hold win and tap v to walk down the list, let go to paste.
+
+Click a text item to keep its formatting. To paste without formatting, move the pointer over the item and click **Aa** on the right.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="art/dark.png">
