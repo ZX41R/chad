@@ -877,13 +877,20 @@ mod tests {
     fn everything_goes_back_the_way_it_came() {
         let p = Private::new();
         let html = b"Version:0.9\r\n<i>x</i>\0".to_vec();
-        let body = Body(vec![(Format::Number(TEXT), utf16("x")), (Format::Name("HTML Format".into()), html.clone())]);
+        let rtf = b"{\\rtf1 x}\0".to_vec();
+        let body = Body(vec![
+            (Format::Number(TEXT), utf16("x")),
+            (Format::Name("HTML Format".into()), html.clone()),
+            (Format::Name("Rich Text Format".into()), rtf.clone()),
+        ]);
         assert!(Board::new(p.hwnd).write(body.clone(), false, false));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("x")));
         assert!(p.paste(name("HTML Format")).unwrap().starts_with(&html));
+        assert!(p.paste(name("Rich Text Format")).unwrap().starts_with(&rtf));
         assert!(Board::new(p.hwnd).write(body.clone(), true, false));
         assert!(p.paste(TEXT).unwrap().starts_with(&utf16("x")));
         assert_eq!(p.paste(name("HTML Format")), None);
+        assert_eq!(p.paste(name("Rich Text Format")), None);
     }
 
     #[test]

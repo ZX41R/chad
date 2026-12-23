@@ -64,7 +64,7 @@ fn inside(at: Rect, radius: f32, x: i32, y: i32) -> u32 {
     ((radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) * 255.0) as u32
 }
 
-fn mix(under: u32, over: u32, part: u32) -> u32 {
+pub(crate) fn mix(under: u32, over: u32, part: u32) -> u32 {
     [0, 8, 16].iter().fold(0, |out, s| out | (((over >> s & 0xff) * part + (under >> s & 0xff) * (255 - part) + 127) / 255) << s)
 }
 

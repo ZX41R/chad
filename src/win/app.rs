@@ -83,9 +83,12 @@ struct Up {
     /// Which card that is the inside of.
     inside_of: u64,
     mouse: (i32, i32),
-    /// The hint under it.
-    hot: Option<Key>,
-    pressed: Option<Hit>,
+    /// What is under it.
+    hot: Option<Hit>,
+    tip_due: Option<Instant>,
+    tip: Option<Tip>,
+    /// Remember the card's timestamp in case another clip takes its place.
+    pressed: Option<(Hit, Option<u64>)>,
     wheel: i32,
     /// Since when the panel can be seen. This one and the next are in `GetTickCount` time,
     /// like the messages.
@@ -163,6 +166,62 @@ struct Anchor {
     work: Rect,
     /// The window is in a layer above ours.
     covered: bool,
+}
+
+struct Tip(HWND);
+
+impl Drop for Tip {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+impl Tip {
+    fn position(panel: Rect, work: Rect, y: i32, w: i32, h: i32, gap: i32) -> Option<(i32, i32)> {
+        let x = panel.right + gap;
+        let y = (y - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
+        if x + w <= work.right {
+            return Some((x, y));
+        }
+        let left = panel.left - gap - w;
+        if left >= work.left {
+            return Some((left, y));
+        }
+        let x = (panel.right - w).max(work.left);
+        if panel.bottom + gap + h <= work.bottom {
+            return Some((x, panel.bottom + gap));
+        }
+        (panel.top - gap - h >= work.top).then_some((x, panel.top - gap - h))
+    }
+
+    fn show(owner: HWND, up: &Up, fonts: &Fonts) -> Option<Self> {
+        use crate::view::{Face, Item, Side};
+        let Some(Hit::Plain(spot)) = up.hot else { return None };
+        let button = up.page.rows.iter().find(|r| r.spot == spot)?.plain?;
+        let label = "Paste as plain text";
+        let (size, theme) = (&up.size, up.theme);
+        let (w, h) = (fonts.width(Face::Small, label) + size.px(18), size.px(26));
+        let (left, top) = up.anchor.place(size, up.ink.h);
+        let panel = Rect::new(left, top, size.w, up.ink.h);
+        let (x, y) = Self::position(panel, up.anchor.work, top + button.top + button.h() / 2, w, h, size.px(6))?;
+        let mut ink = Ink::new(w, h)?;
+        let edge = size.px(1);
+        let at = Rect::new(edge, edge, w - 2 * edge, h - 2 * edge);
+        ink.draw(&[
+            Item::Fill(Rect::new(0, 0, w, h), theme.line),
+            Item::Fill(at, theme.back),
+            Item::Text { at, face: Face::Small, color: theme.ink, side: Side::Middle, text: label.into() },
+        ], fonts);
+        // A separate click-through window keeps the preview and the paste target intact.
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let hwnd = unsafe { CreateWindowExW(style, wide("STATIC").as_ptr(), wide(label).as_ptr(), WS_POPUP,
+            x, y, w, h, owner, null_mut(), GetModuleHandleW(null()), null()) };
+        if hwnd.is_null() { return None }
+        let tip = Tip(hwnd);
+        if !ink.popup(hwnd, x, y) { return None }
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Some(tip)
+    }
 }
 
 impl Anchor {
@@ -368,6 +427,8 @@ impl App {
             inside_of: 0,
             mouse: (mouse.x, mouse.y),
             hot: None,
+            tip_due: None,
+            tip: None,
             pressed: None,
             wheel: 0,
             since: 0,
@@ -486,7 +547,13 @@ impl App {
             up.riding = win_down().then(ticks);
             // Win was held to walk down the list, letting go picks
             if let (None, true, Some(spot)) = (up.riding, up.walked, up.panel.selected()) {
-                self.paste(spot, false, None);
+                return self.paste(spot, false, None);
+            }
+        }
+        if up.tip_due.is_some_and(|due| Instant::now() >= due) {
+            up.tip_due = None;
+            if let Some((_, fonts)) = &self.fonts {
+                up.tip = Tip::show(self.hwnd, up, fonts);
             }
         }
     }
@@ -512,6 +579,14 @@ impl App {
         let ruler = |face, text: &str| fonts.width(face, text);
         up.page = view::page(&mut up.panel, &self.deck, &up.size, h, &ruler);
         view::clamp_look(&mut up.panel, &up.inside);
+        // the rows can move under a mouse that does not
+        let (left, top) = up.anchor.place(&up.size, h);
+        let hot = view::hit(&up.page, up.mouse.0 - left, up.mouse.1 - top);
+        if hot != up.hot || !up.shown {
+            up.tip = None;
+            up.hot = hot;
+            up.tip_due = matches!(hot, Some(Hit::Plain(_))).then(|| Instant::now() + Duration::from_secs(1));
+        }
         let view = View {
             deck: &self.deck,
             panel: &up.panel,
@@ -554,25 +629,31 @@ impl App {
             return;
         }
         let hit = view::hit(&up.page, x, y);
-        let hot = if let Some(Hit::Key(key)) = hit { Some(key) } else { None };
-        let changed = std::mem::replace(&mut up.hot, hot) != hot;
-        if matches!(hit, Some(Hit::Card(spot)) if up.panel.select(spot)) || changed {
+        let changed = up.hot != hit;
+        if matches!(hit, Some(Hit::Card(spot) | Hit::Plain(spot)) if up.panel.select(spot)) || changed {
             self.draw();
         }
-        // or the hint stays lit when the mouse goes away
+        // or the button stays lit when the mouse goes away
         let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
         unsafe { TrackMouseEvent(&mut track) };
     }
 
     fn button(&mut self, x: i32, y: i32, pressed: bool) {
         let Some(up) = &mut self.up else { return };
-        let hit = view::hit(&up.page, x, y);
+        let hit = view::hit(&up.page, x, y).map(|hit| {
+            let card = match hit {
+                Hit::Card(spot) | Hit::Plain(spot) => self.deck.get(spot).map(|c| c.at),
+                Hit::Key(_) => None,
+            };
+            (hit, card)
+        });
         if pressed {
             up.pressed = hit;
-        } else if hit.is_some() && up.pressed.take() == hit {
+        } else if up.pressed.take() == hit {
             match hit {
-                Some(Hit::Card(spot)) => self.paste(spot, down(VK_SHIFT), None),
-                Some(Hit::Key(key)) => self.key(key, None),
+                Some((Hit::Card(spot), _)) => self.paste(spot, down(VK_SHIFT), None),
+                Some((Hit::Plain(spot), _)) => self.paste(spot, true, None),
+                Some((Hit::Key(key), _)) => self.key(key, None),
                 None => {}
             }
         }
@@ -836,6 +917,25 @@ mod tests {
             self.press(WIN_V, MOD_WIN, VK_V, 400);
         }
 
+        /// The middle of the plain text button of a card.
+        fn plain(&self, spot: Spot) -> (i32, i32) {
+            let row = self.app.up.as_ref().unwrap().page.rows.iter().find(|r| r.spot == spot).unwrap();
+            let at = row.plain.unwrap();
+            ((at.left + at.right) / 2, (at.top + at.bottom) / 2)
+        }
+
+        /// A mouse message for a place in the panel.
+        fn mouse(&mut self, message: u32, (x, y): (i32, i32)) {
+            let up = self.app.up.as_ref().unwrap();
+            let (left, top) = up.anchor.place(&up.size, up.ink.h);
+            let msg = MSG { hwnd: self.app.hwnd, message, lParam: ((y << 16) | (x & 0xffff)) as isize, pt: POINT { x: left + x, y: top + y }, ..unsafe { std::mem::zeroed() } };
+            assert!(self.app.handle(&msg));
+        }
+
+        fn hot(&self) -> Option<Hit> {
+            self.app.up.as_ref()?.hot
+        }
+
         fn visible(&self) -> bool {
             // IsWindowVisible also asks the desktop, and this one never is
             unsafe { GetWindowLongW(self.app.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
@@ -989,6 +1089,156 @@ mod tests {
         b.wait(150);
         assert_eq!(b.copied(), "one");
         assert_eq!(b.lines(), ["one", "three", "two"], "our own copy came back as a new card");
+    }
+
+    /// Copies a text with formatting, the way a browser does.
+    fn formatted(b: &mut Bench, text: &str) {
+        let cards = b.app.deck.recent.len();
+        b.board.copy(&[(13, &units(text)), (format("HTML Format"), b"<b>formatted</b>")]);
+        b.until(|app| app.deck.recent.len() == cards + 1);
+    }
+
+    /// Clicks the button of a formatted text, and sees what gets pasted.
+    fn click_plain(pinned: bool) {
+        let mut b = Bench::new();
+        formatted(&mut b, "rich");
+        b.copy("newer");
+        b.until(|app| app.deck.recent.len() == 2);
+        b.win_v();
+        let mut spot = Spot::Recent(1);
+        if pinned {
+            b.key(VK_DOWN);
+            b.key(VK_TAB);
+            spot = Spot::Pin(0);
+        }
+        let at = b.plain(spot);
+        b.mouse(WM_LBUTTONDOWN, at);
+        assert!(b.visible());
+        b.mouse(WM_LBUTTONUP, at);
+        assert!(!b.visible());
+        b.wait(150);
+        assert_eq!((b.copied().as_str(), b.board.paste(format("HTML Format"))), ("rich", None));
+    }
+
+    #[test]
+    fn the_plain_text_button_pastes_without_the_formatting() {
+        click_plain(false);
+    }
+
+    #[test]
+    fn the_plain_text_button_of_a_pin_does_the_same() {
+        click_plain(true);
+    }
+
+    #[test]
+    fn the_plain_text_button_works_on_what_a_search_found() {
+        let mut b = Bench::new();
+        formatted(&mut b, "rich");
+        b.copy("newer");
+        b.until(|app| app.deck.recent.len() == 2);
+        b.win_v();
+        b.app.key(Key::Char('r', 'r'), None);
+        b.app.key(Key::Char('i', 'i'), None);
+        let at = b.plain(Spot::Recent(1));
+        b.mouse(WM_LBUTTONDOWN, at);
+        b.mouse(WM_LBUTTONUP, at);
+        b.wait(150);
+        assert_eq!((b.copied().as_str(), b.board.paste(format("HTML Format"))), ("rich", None));
+    }
+
+    #[test]
+    fn a_click_next_to_the_plain_text_button_keeps_the_formatting() {
+        let mut b = Bench::new();
+        formatted(&mut b, "rich");
+        b.board.copy(&[]);
+        b.win_v();
+        let at = (b.app.up.as_ref().unwrap().size.px(100), b.plain(Spot::Recent(0)).1);
+        b.mouse(WM_LBUTTONDOWN, at);
+        b.mouse(WM_LBUTTONUP, at);
+        b.wait(150);
+        assert_eq!(b.copied(), "rich");
+        assert!(b.board.paste(format("HTML Format")).is_some_and(|html| html.starts_with(b"<b>formatted</b>")));
+    }
+
+    #[test]
+    fn letting_go_somewhere_else_than_pressed_pastes_nothing() {
+        let mut b = Bench::with(&["one", "two"]);
+        b.win_v();
+        let (first, second) = (b.plain(Spot::Recent(0)), b.plain(Spot::Recent(1)));
+        let card = (b.app.up.as_ref().unwrap().size.px(100), second.1);
+        for (from, to) in [(first, second), (second, card), (card, second)] {
+            b.mouse(WM_LBUTTONDOWN, from);
+            b.mouse(WM_LBUTTONUP, to);
+            assert!(b.visible(), "{from:?} {to:?}");
+        }
+        assert_eq!(b.lines(), ["two", "one"]);
+    }
+
+    /// The row is in the same place, but it is another clip now.
+    #[test]
+    fn a_new_clip_under_a_pressed_plain_text_button_is_not_pasted() {
+        let mut b = Bench::with(&["one", "two"]);
+        b.win_v();
+        let at = b.plain(Spot::Recent(0));
+        b.mouse(WM_LBUTTONDOWN, at);
+        b.copy("three");
+        b.until(|app| app.deck.recent.len() == 3);
+        // the panel can be taller now, the row is still the first one
+        let at = b.plain(Spot::Recent(0));
+        b.mouse(WM_LBUTTONUP, at);
+        assert!(b.visible());
+    }
+
+    #[test]
+    fn tooltip_stays_outside_the_panel() {
+        let work = Rect::new(-1000, 0, 1000, 800);
+        let at = |x, y, w| Tip::position(Rect::new(x, y, w, 300), work, y + 20, 140, 26, 6);
+        assert_eq!(at(-900, 0, 400), Some((-494, 7)));
+        assert_eq!(at(-400, 0, 400), Some((-546, 7)));
+        assert_eq!(at(-1000, 0, 1000), Some((-140, 306)));
+        assert_eq!(at(-1000, 500, 1000), Some((-140, 468)));
+        assert_eq!(Tip::position(work, work, 20, 140, 26, 6), None);
+    }
+
+    #[test]
+    fn the_plain_text_button_lights_up_and_selects_its_row() {
+        let mut b = Bench::with(&["one", "two"]);
+        b.win_v();
+        let at = b.plain(Spot::Recent(1));
+        let started = Instant::now();
+        b.mouse(WM_MOUSEMOVE, at);
+        assert_eq!((b.hot(), b.selected()), (Some(Hit::Plain(Spot::Recent(1))), Some(Spot::Recent(1))));
+        let due = b.app.up.as_ref().unwrap().tip_due.unwrap();
+        assert!(due >= started + Duration::from_secs(1) && due <= Instant::now() + Duration::from_secs(1));
+        b.app.up.as_mut().unwrap().tip_due = Some(Instant::now());
+        let before = b.app.up.as_ref().unwrap().page.clone();
+        b.app.tick();
+        assert!(b.app.up.as_ref().unwrap().tip_due.is_none());
+        assert_eq!(b.app.up.as_ref().unwrap().page, before);
+        let tip = b.app.up.as_ref().unwrap().tip.as_ref().unwrap().0;
+        assert_ne!(unsafe { GetWindowLongW(tip, GWL_STYLE) } as u32 & WS_VISIBLE, 0);
+        b.mouse(WM_MOUSEMOVE, (b.app.up.as_ref().unwrap().size.px(100), at.1));
+        assert_eq!(unsafe { IsWindow(tip) }, 0);
+        assert_eq!((b.hot(), b.selected()), (Some(Hit::Card(Spot::Recent(1))), Some(Spot::Recent(1))));
+        b.mouse(WM_MOUSEMOVE, at);
+        assert!(b.app.up.as_ref().unwrap().tip_due.is_some());
+        b.mouse(WM_MOUSELEAVE, (-1, -1));
+        assert!(b.app.up.as_ref().unwrap().tip_due.is_none());
+        assert_eq!(b.hot(), None);
+    }
+
+    /// The mouse stays where it is and the list moves.
+    #[test]
+    fn the_light_follows_the_rows() {
+        let mut b = Bench::with(&["one", "two"]);
+        b.win_v();
+        let at = b.plain(Spot::Recent(1));
+        b.mouse(WM_MOUSEMOVE, at);
+        b.app.key(Key::Tab, None);
+        let up = b.app.up.as_ref().unwrap();
+        let (left, top) = up.anchor.place(&up.size, up.ink.h);
+        assert_eq!(up.hot, view::hit(&up.page, up.mouse.0 - left, up.mouse.1 - top));
+        assert_ne!(up.hot, Some(Hit::Plain(Spot::Recent(1))));
     }
 
     #[test]
