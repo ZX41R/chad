@@ -166,6 +166,10 @@ struct Anchor {
 }
 
 impl Anchor {
+    fn at_pointer(mouse: POINT, work: Rect) -> Self {
+        Self { caret: Some(Rect::new(mouse.x, mouse.y, 0, 0)), window: work, work, covered: false }
+    }
+
     fn gap(size: &Size) -> i32 {
         size.px(8)
     }
@@ -330,17 +334,24 @@ impl App {
         self.close(None);
         self.held = None;
         let target = unsafe { GetForegroundWindow() };
-        let (window, mut screen) = around(target);
-        let covered = covers_us(target);
-        let caret = if target.is_null() || covered { None } else { self.caret.find(target, window, screen.dpi) };
-        if let Some(c) = caret {
-            screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
-        }
+        // Use one pointer sample for placement, monitor scaling and hover tracking.
+        let mut mouse = POINT { x: 0, y: 0 };
+        let (anchor, screen) = if unsafe { GetCursorPos(&mut mouse) } != 0 {
+            let screen = Screen::at(unsafe { MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST) });
+            (Anchor::at_pointer(mouse, screen.work), screen)
+        } else {
+            let (window, mut screen) = around(target);
+            let covered = covers_us(target);
+            let caret = if target.is_null() || covered { None } else { self.caret.find(target, window, screen.dpi) };
+            if let Some(c) = caret {
+                screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
+            }
+            (Anchor { caret, window, work: screen.work, covered }, screen)
+        };
         let (size, theme) = (theme::size(screen.dpi), theme(&Hive::default()));
         if self.fonts.as_ref().is_none_or(|f| f.0 != size) {
             self.fonts = Some((size, Fonts::new(&size)));
         }
-        let anchor = Anchor { caret, window, work: screen.work, covered };
         let Some(ink) = Ink::new(size.w, view::height(&self.deck, false, &size, anchor.room(&size))) else { return };
         let mut panel = Panel::open(&self.deck);
         let admin = !target.is_null() && out_of_reach(target);
@@ -350,8 +361,6 @@ impl App {
             None if admin => Some("Runs as admin, press Ctrl+V there yourself".into()),
             None => None,
         };
-        let mut mouse = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut mouse) };
         self.up = Some(Up {
             target,
             admin,
@@ -852,6 +861,15 @@ mod tests {
 
     fn units(text: &str) -> Vec<u8> {
         text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn pointer_placement_respects_monitor_edges_and_scale() {
+        let work = Rect::new(-1920, 0, 1920, 1040);
+        let size = Size::new(144);
+        let at = |x, y| Anchor::at_pointer(POINT { x, y }, work).place(&size, 400);
+        assert_eq!(at(-1700, 100), (-1700, 112));
+        assert_eq!(at(-1, 1039), (-size.w, 627));
     }
 
     #[test]
