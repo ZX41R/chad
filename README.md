@@ -2,9 +2,9 @@
   <img src="art/logo.png" width="760" alt="chad, printed on a punch card. The holes are real punch card code and read: chad, the bit of paper that falls out when you punch a card.">
 </p>
 
-I copy and paste all day. The Windows one kept hanging on me, worse with every pin. So I built my own.
+I copy and paste all day. The Windows clipboard history kept hanging on me, worse with every pin. So I built my own.
 
-chad takes over Win+V. Same key, looks like the rest of Windows 11, and your pins come along. One exe, 442 KB. No tray icon, no settings, nothing goes online.
+chad takes over Win+V. Same key, looks like the rest of Windows 11, and your pins come along. One exe, 440 KB. No tray icon, no settings, nothing goes online.
 
 <p align="center">
   <img src="art/demo.gif" width="760" alt="Two Notepad windows side by side getting the same keys at the same time. On the right chad's list is there at once and the text is pasted while the Windows panel on the left is still open.">
@@ -26,7 +26,7 @@ Time yours with `cargo run --release --example stopwatch`. It works on theirs an
 
 ## Get it
 
-Download chad.exe from the [releases](https://github.com/ZX41R/chad/releases/latest), run it, press Take over. Your Windows pins get copied first. Then Explorer restarts once, that's what lets go of Win+V.
+Download [chad.exe](https://github.com/ZX41R/chad/releases/latest/download/chad.exe), run it, press Take over. Your Windows pins get copied first. Then Explorer restarts once, that's what lets go of Win+V.
 
 It isn't signed, so SmartScreen will nag. More info, Run anyway. Or build it yourself with `cargo build --release`.
 
