@@ -20,7 +20,9 @@ Same keys, same clips, real time. That's a test VM with no graphics card, so bot
 
 My PC, ten openings each, timed from the key press, medians. Both had 9 pins, chad had 477 clips on top. Memory is what Task Manager shows, for Windows that's TextInputHost.exe.
 
-On the VM, six rounds of ten: theirs had the window up in 36 to 72 ms and was done drawing in 364 to 491, chad in 3 to 4 and 55 to 85. Memory 155 to 204 MB against 1.6.
+On the VM, six rounds of ten: theirs had the window up in 36 to 72 ms and was done drawing in 364 to 491, chad in 3 to 4 and 55 to 85. Memory 155 to 204 MB against 1.6. The first opening after the clipboard service starts took theirs 0.5 to 1.4 s, chad's first one 5 to 38 ms.
+
+The list has a thread of its own. When some program sits on the clipboard, it still opens and tells you which one.
 
 Time yours with `cargo run --release --example stopwatch`. It works on theirs and on mine.
 
