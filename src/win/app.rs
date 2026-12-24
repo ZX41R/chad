@@ -248,7 +248,7 @@ impl App {
             WM_MOUSELEAVE => self.hover(-1, -1, (msg.pt.x, msg.pt.y)),
             WM_LBUTTONDOWN => self.button(x, y, true),
             WM_LBUTTONUP => self.button(x, y, false),
-            WM_MOUSEWHEEL => self.wheel((w >> 16) as i16 as i32),
+            WM_MOUSEWHEEL => self.wheel((w >> 16) as i16 as i32, (x, y)),
             // windows wants to see this one too
             WM_INPUT => {
                 self.clicked(l);
@@ -578,13 +578,22 @@ impl App {
         }
     }
 
-    fn wheel(&mut self, delta: i32) {
+    fn wheel(&mut self, delta: i32, mouse: (i32, i32)) {
         let Some(up) = &mut self.up else { return };
         up.wheel -= delta;
         let notches = up.wheel / WHEEL_DELTA as i32;
         up.wheel %= WHEEL_DELTA as i32;
-        let act = up.panel.wheel(notches);
-        self.act(act, None);
+        if notches == 0 { return }
+        let lines = notches as isize * 3;
+        up.mouse = mouse;
+        if up.panel.look {
+            let act = up.panel.scroll_lines(lines);
+            return self.act(act, None);
+        }
+        let (_, top) = up.anchor.place(&up.size, up.ink.h);
+        if view::wheel(&mut up.panel, &up.page, &self.deck, &up.size, mouse.1 - top, lines) {
+            self.draw();
+        }
     }
 
     /// A mouse button went down somewhere.
@@ -989,6 +998,24 @@ mod tests {
         b.wait(150);
         assert_eq!(b.copied(), "one");
         assert_eq!(b.lines(), ["one", "three", "two"], "our own copy came back as a new card");
+    }
+
+    #[test]
+    fn wheel_scrolls_three_rows_and_keeps_partial_notches() {
+        let mut b = Bench::with(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"]);
+        b.win_v();
+        let up = b.app.up.as_ref().unwrap();
+        let (left, top) = up.anchor.place(&up.size, up.ink.h);
+        let mouse = (left + up.size.w / 2, top + up.page.rows[1].at.top + 1);
+        b.app.wheel(-60, mouse);
+        assert_eq!(b.app.up.as_ref().unwrap().panel.top.1, 0);
+        b.app.wheel(-60, mouse);
+        assert_eq!(b.app.up.as_ref().unwrap().page.rows[0].spot, Spot::Recent(3));
+        assert_eq!(b.selected(), Some(Spot::Recent(4)));
+        b.app.wheel(120, mouse);
+        assert_eq!(b.selected(), Some(Spot::Recent(1)));
+        b.key(VK_DOWN);
+        assert_eq!(b.selected(), Some(Spot::Recent(2)));
     }
 
     #[test]

@@ -235,7 +235,7 @@ pub fn page(panel: &mut Panel, deck: &Deck, size: &Size, h: i32, ruler: &Ruler) 
         }
     }
 
-    let tall: Vec<i32> = panel.recent.iter().map(|i| deck.get(Spot::Recent(*i)).map_or(0, |c| size.row_h(c))).collect();
+    let tall = recent_heights(panel, deck, size);
     panel.top.1 = scroll(&tall, panel.top.1, sel.checked_sub(pins), foot - y);
     let (before, start) = (page.rows.len(), y);
     for (i, h) in panel.recent.iter().zip(&tall).skip(panel.top.1) {
@@ -295,6 +295,40 @@ fn scroll(tall: &[i32], top: usize, sel: Option<usize>, room: i32) -> usize {
         top -= 1;
     }
     top
+}
+
+fn recent_heights(panel: &Panel, deck: &Deck, size: &Size) -> Vec<i32> {
+    panel.recent.iter().map(|i| deck.get(Spot::Recent(*i)).map_or(0, |c| size.row_h(c))).collect()
+}
+
+/// Move the visible rows first. Select the clip that arrives under the pointer.
+pub fn wheel(panel: &mut Panel, page: &Page, deck: &Deck, size: &Size, y: i32, lines: isize) -> bool {
+    let shown = page.rows.partition_point(|r| matches!(r.spot, Spot::Pin(_)));
+    let over_pins = page.rows[..shown].iter().any(|r| (r.at.top..r.at.bottom).contains(&y));
+    if shown > 0 && (over_pins || panel.recent.is_empty()) && shown < panel.pins.len() {
+        let next = panel.top.0.saturating_add_signed(lines).min(panel.pins.len() - shown);
+        if next == panel.top.0 { return false }
+        panel.top.0 = next;
+        let slot = page.rows[..shown].iter().position(|r| (r.at.top..r.at.bottom).contains(&y)).unwrap_or(0);
+        panel.select(Spot::Pin(panel.pins[next + slot]));
+        return true;
+    }
+    let Some(first) = page.rows.get(shown) else { return false };
+    let room = page.h - size.foot() - first.at.top;
+    let tall = recent_heights(panel, deck, size);
+    let next = scroll(&tall, panel.top.1.saturating_add_signed(lines), None, room);
+    if next == panel.top.1 { return false }
+    panel.top.1 = next;
+    let mut bottom = first.at.top;
+    let mut selected = next;
+    for (i, h) in tall.iter().enumerate().skip(next) {
+        bottom += h;
+        if bottom > page.h - size.foot() { break }
+        selected = i;
+        if y < bottom { break }
+    }
+    panel.select(Spot::Recent(panel.recent[selected]));
+    true
 }
 
 /// Keeps the look view from scrolling past its last line.
@@ -800,6 +834,53 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn wheel_moves_the_list_under_the_pointer_even_with_pictures_and_pins() {
+        let t = Temp::new();
+        let d = deck(&t, 15, 24);
+        let s = Size::new(96);
+        let h = height(&d, false, &s, 500);
+        let mut p = Panel::open(&d);
+        let first = page(&mut p, &d, &s, h, &six);
+        let recent = first.rows.iter().find(|r| matches!(r.spot, Spot::Recent(_))).unwrap();
+        let y = recent.at.top + 2 * s.row() + 1;
+        assert!(wheel(&mut p, &first, &d, &s, y, 3));
+        let moved = page(&mut p, &d, &s, h, &six);
+        assert_eq!(p.top, (0, 3));
+        assert_eq!(hit(&moved, s.w / 2, y), p.selected().map(Hit::Card));
+        assert!(wheel(&mut p, &moved, &d, &s, first.rows[0].at.top, 3));
+        let pinned = page(&mut p, &d, &s, h, &six);
+        assert_eq!(p.top, (3, 3));
+        assert_eq!(p.selected(), Some(Spot::Pin(3)));
+        assert!(wheel(&mut p, &pinned, &d, &s, y, 100));
+        let end = page(&mut p, &d, &s, h, &six);
+        assert_eq!(end.rows.last().unwrap().spot, Spot::Recent(23));
+        assert!(!wheel(&mut p, &end, &d, &s, y, 3));
+        assert!(wheel(&mut p, &end, &d, &s, y, -100));
+        assert_eq!(p.top, (3, 0));
+    }
+
+    #[test]
+    fn wheel_uses_filtered_positions_and_leaves_short_lists_alone() {
+        let t = Temp::new();
+        let d = deck(&t, 0, 25);
+        let s = Size::new(96);
+        let h = height(&d, false, &s, 260);
+        let mut p = Panel::open(&d);
+        p.key(Key::Char('/', '/'), &d);
+        p.key(Key::Char('1', '1'), &d);
+        let first = page(&mut p, &d, &s, h, &six);
+        let y = first.rows[0].at.top;
+        assert!(wheel(&mut p, &first, &d, &s, y, 3));
+        assert_eq!(p.selected(), Some(Spot::Recent(p.recent[3])));
+        p.key(Key::Char('2', '2'), &d);
+        let short = page(&mut p, &d, &s, h, &six);
+        assert_eq!(short.rows.len(), 1);
+        let selected = p.selected();
+        assert!(!wheel(&mut p, &short, &d, &s, y, 3));
+        assert_eq!(p.selected(), selected);
     }
 
     #[test]
