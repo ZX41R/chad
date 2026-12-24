@@ -199,13 +199,8 @@ impl Panel {
         self.set_search(Some(text), deck)
     }
 
-    /// Notches, down is positive.
-    pub fn wheel(&mut self, notches: i32) -> Act {
-        let step = |at: usize, by: i32| at.saturating_add_signed(by as isize);
-        if self.look {
-            return self.scroll(step(self.look_top, notches * 3));
-        }
-        self.go(step(self.sel, notches))
+    pub fn scroll_lines(&mut self, lines: isize) -> Act {
+        self.scroll(self.look_top.saturating_add_signed(lines))
     }
 
     /// Call when the deck changed. `keep` is the card that should stay selected.
@@ -420,23 +415,20 @@ mod tests {
         assert_eq!((p.key(Key::Delete, &d), p.armed), (Act::Draw, Some(Armed::RemovePin)));
         assert!(p.select(Spot::Pin(1)));
         assert_eq!((p.key(Key::Delete, &d), p.armed), (Act::Draw, Some(Armed::RemovePin)));
-        p.wheel(-1);
+        p.key(Key::Up, &d);
         assert_eq!(p.key(Key::Delete, &d), Act::Draw);
         assert_eq!(p.key(Key::Delete, &d), Act::Remove(Spot::Pin(0)));
     }
 
     #[test]
-    fn the_wheel_moves_the_selection_or_scrolls_the_look() {
+    fn scrolling_inside_a_clip_keeps_the_selection() {
         let t = Temp::new();
         let d = deck(&t, &[], &["r1", "r2", "r3"]);
         let mut p = Panel::open(&d);
-        assert_eq!(p.wheel(1), Act::Draw);
-        assert_eq!(p.selected(), Some(Spot::Recent(1)));
-        assert_eq!((p.wheel(-1), p.wheel(-1)), (Act::Draw, Act::Nothing));
         p.key(Key::Right, &d);
-        p.wheel(2);
+        p.scroll_lines(6);
         assert_eq!((p.look_top, p.selected()), (6, Some(Spot::Recent(0))));
-        p.wheel(-5);
+        p.scroll_lines(-15);
         assert_eq!(p.look_top, 0);
     }
 
