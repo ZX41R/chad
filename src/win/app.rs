@@ -11,14 +11,14 @@ use super::{
     keys::{self, Grab, WIN_V, down, win_down},
     now,
     registry::Hive,
-    theme::{self, theme},
+    theme::{self, contrast, theme},
     wide,
 };
 use crate::{
     deck::{Deck, Spot, Vault},
     panel::{Act, Key, Panel},
     place::{Rect, beside, place},
-    view::{self, Hit, Inside, Page, Size, Theme, View},
+    view::{self, DARK, Hit, Inside, Page, Size, Theme, View},
 };
 use std::{
     io,
@@ -32,7 +32,7 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, SystemInformation::GetTickCount, Threading::*},
-    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
+    UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
 };
 
 /// Window class, also how a second chad finds the first.
@@ -48,8 +48,8 @@ pub struct App {
     deck: Deck,
     clips: Clips,
     caret: Caret,
-    /// For the size the panel had last.
-    fonts: Option<(Size, Fonts)>,
+    /// For the size the panel had last, and on glass or not.
+    fonts: Option<((Size, bool), Fonts)>,
     /// Whether Win+V is ours.
     win_v: bool,
     /// The Explorer it was free under, until that one has lasted another second.
@@ -73,6 +73,7 @@ struct Up {
     grab: Grab,
     size: Size,
     theme: Theme,
+    glass: bool,
     anchor: Anchor,
     panel: Panel,
     page: Page,
@@ -337,8 +338,9 @@ impl App {
             screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
         }
         let (size, theme) = (theme::size(screen.dpi), theme(&Hive::default()));
-        if self.fonts.as_ref().is_none_or(|f| f.0 != size) {
-            self.fonts = Some((size, Fonts::new(&size)));
+        let glass = glass(self.hwnd, theme == DARK);
+        if self.fonts.as_ref().is_none_or(|f| f.0 != (size, glass)) {
+            self.fonts = Some(((size, glass), Fonts::new(&size, glass)));
         }
         let anchor = Anchor { caret, window, work: screen.work, covered };
         let Some(ink) = Ink::new(size.w, view::height(&self.deck, false, &size, anchor.room(&size))) else { return };
@@ -359,6 +361,7 @@ impl App {
             grab: Grab::new(self.hwnd),
             size,
             theme,
+            glass,
             anchor,
             page: Page::default(),
             panel,
@@ -523,7 +526,13 @@ impl App {
             ruler: &ruler,
             loading: self.loading,
         };
-        up.ink.draw(&view.draw(&up.page), fonts);
+        if up.glass {
+            let [white, black] = [up.theme.on(true), up.theme.on(false)];
+            let on = |theme| View { theme, ..view }.draw(&up.page);
+            up.ink.draw_on_glass(&on(&white), &on(&black), fonts);
+        } else {
+            up.ink.draw(&view.draw(&up.page), fonts);
+        }
         unsafe {
             // not before the picture for it is ready, or it is empty for a moment
             if !std::mem::replace(&mut up.shown, true) {
@@ -726,6 +735,23 @@ fn window() -> io::Result<HWND> {
         }
         Ok(hwnd)
     }
+}
+
+/// Puts Mica behind the panel, the tint of the wallpaper that windows have on Windows 11.
+/// False when there is none, before 22H2 and in a contrast theme. When transparency is
+/// turned off in the settings, Windows paints a plain colour there by itself.
+fn glass(hwnd: HWND, dark: bool) -> bool {
+    let set = |what: DWMWINDOWATTRIBUTE, value: i32| unsafe { DwmSetWindowAttribute(hwnd, what as u32, &raw const value as _, 4) == 0 };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
+    let wanted = !contrast();
+    let glass = set(DWMWA_SYSTEMBACKDROP_TYPE, if wanted { DWMSBT_MAINWINDOW } else { DWMSBT_NONE }) && wanted;
+    let all = if glass { -1 } else { 0 };
+    unsafe {
+        DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: all, cxRightWidth: all, cyTopHeight: all, cyBottomHeight: all });
+        // only windows in front get it, and the panel never is
+        DefWindowProcW(hwnd, WM_NCACTIVATE, 1, 0);
+    }
+    glass
 }
 
 /// Only for messages that do not go through the queue. The rest ends up in `App::handle`.

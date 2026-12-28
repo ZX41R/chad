@@ -17,7 +17,7 @@ pub fn theme(hive: &Hive) -> Theme {
 }
 
 /// Whether one of the contrast themes is on.
-fn contrast() -> bool {
+pub fn contrast() -> bool {
     let mut info = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
     let known = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, info.cbSize, &raw mut info as _, 0) } != 0;
     known && info.dwFlags & HCF_HIGHCONTRASTON != 0

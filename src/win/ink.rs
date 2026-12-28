@@ -26,9 +26,11 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    pub fn new(size: &Size) -> Fonts {
+    /// Letters on glass have no coloured edges, there is no telling what is behind them.
+    pub fn new(size: &Size, glass: bool) -> Fonts {
         let dc = unsafe { CreateCompatibleDC(null_mut()) };
         let fonts = FACES.map(|(names, px, quality)| unsafe {
+            let quality = if glass { ANTIALIASED_QUALITY as u32 } else { quality };
             let make = |name: &str| CreateFontW(-size.px(px), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, quality, 0, wide(name).as_ptr());
             let first = make(names[0]);
             // asked for a font it does not have, Windows quietly takes another one
@@ -179,11 +181,25 @@ impl Ink {
         unsafe { GdiFlush() };
     }
 
+    /// Like `draw`, but the background lets through what is behind it. GDI says nothing
+    /// about alpha, so this takes the same picture on white and on black, and how much the
+    /// two differ is how much can be seen through.
+    pub fn draw_on_glass(&mut self, white: &[Item], black: &[Item], fonts: &Fonts) {
+        self.draw(white, fonts);
+        let white = self.pixels().to_vec();
+        self.draw(black, fonts);
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, white.len()) };
+        for (px, white) in px.iter_mut().zip(white) {
+            let alpha = [0, 8, 16].iter().fold(0, |most, s| most.max(255 - (white >> s & 0xff).saturating_sub(*px >> s & 0xff)));
+            *px = *px & 0xffffff | alpha << 24;
+        }
+    }
+
     pub fn show(&self, to: HDC) {
         unsafe { BitBlt(to, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY) };
     }
 
-    /// The finished picture, 0xRRGGBB and nothing useful in the top byte.
+    /// The finished picture, 0xRRGGBB and nothing useful in the top byte, except on glass.
     pub fn pixels(&self) -> &[u32] {
         unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize) }
     }
@@ -202,7 +218,7 @@ impl Drop for Ink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::place::Rect;
+    use crate::{place::Rect, view::{DARK, LIGHT}};
 
     const ALL: [Face; 4] = [Face::Text, Face::Small, Face::Mono, Face::Glyph];
 
@@ -213,7 +229,7 @@ mod tests {
     #[test]
     fn every_font_is_one_of_the_two_asked_for() {
         for dpi in [96, 144, 288] {
-            let fonts = Fonts::new(&Size::new(dpi));
+            let fonts = Fonts::new(&Size::new(dpi), false);
             for (font, (names, ..)) in fonts.fonts.iter().zip(FACES) {
                 let got = face(fonts.dc, *font);
                 assert!(names.contains(&got.as_str()), "{got} instead of {names:?}");
@@ -223,7 +239,7 @@ mod tests {
 
     #[test]
     fn letters_stay_in_their_place() {
-        let fonts = Fonts::new(&Size::new(96));
+        let fonts = Fonts::new(&Size::new(96), false);
         for face in ALL {
             let mut ink = Ink::new(200, 60).unwrap();
             let at = Rect::new(20, 10, 80, 30);
@@ -236,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_line_that_is_too_long_ends_in_dots() {
-        let fonts = Fonts::new(&Size::new(96));
+        let fonts = Fonts::new(&Size::new(96), false);
         let short = |text: &str, room| String::from_utf16(&fonts.short(Face::Text, text, room)).expect("cut an emoji in half");
         assert_eq!(short("fits", 100), "fits");
         for text in ["a line that is too long for this", &"\u{1f600}".repeat(30), &"\u{645}\u{631}\u{62d} ".repeat(20)] {
@@ -253,7 +269,7 @@ mod tests {
     /// Windows reads from the pointer even if the length is 0, and Rust's leads nowhere.
     #[test]
     fn an_empty_text_draws_nothing() {
-        let fonts = Fonts::new(&Size::new(96));
+        let fonts = Fonts::new(&Size::new(96), false);
         for face in ALL {
             let mut ink = Ink::new(50, 20).unwrap();
             ink.draw(&[Item::Fill(Rect::new(0, 0, 50, 20), 0), text(Rect::new(0, 0, 50, 20), face, "")], &fonts);
@@ -264,7 +280,7 @@ mod tests {
 
     #[test]
     fn colours_are_not_mixed_up() {
-        let fonts = Fonts::new(&Size::new(288));
+        let fonts = Fonts::new(&Size::new(288), false);
         let mut ink = Ink::new(90, 60).unwrap();
         let red = Item::Text { at: Rect::new(0, 0, 90, 60), face: Face::Text, color: 0xff0000, side: Side::Middle, text: "\u{2588}\u{2588}".into() };
         ink.draw(&[Item::Fill(Rect::new(0, 0, 90, 60), 0x0000ff), red], &fonts);
@@ -272,8 +288,43 @@ mod tests {
     }
 
     #[test]
+    fn glass_can_be_seen_through_but_letters_and_pictures_cannot() {
+        let (size, all) = (Size::new(96), Rect::new(0, 0, 90, 60));
+        let fonts = Fonts::new(&size, true);
+        for (theme, layer) in [(DARK, 0xffffff), (LIGHT, 0)] {
+            let on = |white| {
+                let theme = theme.on(white);
+                let block = Item::Text { at: Rect::new(0, 0, 40, 30), face: Face::Text, color: theme.ink, side: Side::Middle, text: "\u{2588}\u{2588}".into() };
+                [Item::Fill(all, theme.back), Item::Fill(Rect::new(0, 40, 90, 50), theme.pick), Item::Fill(Rect::new(60, 0, 90, 30), 0x336699), block]
+            };
+            let mut ink = Ink::new(90, 60).unwrap();
+            ink.draw_on_glass(&on(true), &on(false), &fonts);
+            let at = |x: usize, y: usize| ink.pixels()[y * 90 + x];
+            assert_eq!((at(50, 5), at(70, 5), at(20, 15)), (0, 0xff336699, 0xff000000 | theme.ink));
+            // a thin layer, on the usual background as good as the usual colour
+            let (pick, back) = (at(5, 45), theme.back & 0xff);
+            let alpha = pick >> 24;
+            assert!((10..40).contains(&alpha) && pick & 0xff == layer & alpha, "{pick:x}");
+            assert!(((pick & 0xff) + back * (255 - alpha) / 255).abs_diff(theme.pick & 0xff) <= 1, "{pick:x}");
+            assert!(ink.pixels().iter().all(|p| [0, 8, 16].iter().all(|s| p >> s & 0xff <= p >> 24)));
+        }
+    }
+
+    /// The lines of the look view are measured without knowing about the glass.
+    #[test]
+    fn letters_are_as_wide_on_glass() {
+        for dpi in [96, 120, 144, 192] {
+            let (plain, glass) = (Fonts::new(&Size::new(dpi), false), Fonts::new(&Size::new(dpi), true));
+            for face in ALL {
+                let text = "The quick brown fox, 0123456789 {}();";
+                assert_eq!(plain.width(face, text), glass.width(face, text), "{dpi} {face:?}");
+            }
+        }
+    }
+
+    #[test]
     fn measuring_agrees_with_itself() {
-        let fonts = Fonts::new(&Size::new(96));
+        let fonts = Fonts::new(&Size::new(96), false);
         for face in [Face::Text, Face::Small, Face::Mono] {
             let units: Vec<u16> = "aaaaaaaa".encode_utf16().collect();
             assert_eq!(fonts.fits(face, &units, fonts.width(face, "aaaa")), 4, "{face:?}");

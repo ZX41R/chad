@@ -249,7 +249,7 @@ impl Worker {
             return Inside::Lines(vec!["This clip can't be read".into()]);
         };
         if let Some(text) = text_of(&body) {
-            let fonts = Fonts::new(size);
+            let fonts = Fonts::new(size, false);
             return Inside::Lines(wrap(&text, LINES, |line, right| fonts.fits(Face::inside(right), line, room.0)));
         }
         match picture_of(&body) {

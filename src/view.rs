@@ -30,6 +30,26 @@ pub struct Theme {
 pub const DARK: Theme = Theme { back: 0x2c2c2c, line: 0x454545, ink: 0xffffff, dim: 0x9d9d9d, pick: 0x3d3d3d, picked: 0xffffff, alert: 0xff99a4 };
 pub const LIGHT: Theme = Theme { back: 0xf9f9f9, line: 0xd6d6d6, ink: 0x1a1a1a, dim: 0x6e6e6e, pick: 0xeaeaea, picked: 0x1a1a1a, alert: 0xc42b1c };
 
+impl Theme {
+    /// The same one on a black or a white background, for `Ink::draw_on_glass`. Lines and
+    /// the selection turn into a thin layer of white, or of black in the light theme, that
+    /// looks the same on the usual background and takes on the colour of any other.
+    pub fn on(self, white: bool) -> Theme {
+        let (dark, back) = (self.back & 0xff < 0x80, self.back & 0xff);
+        let layer = |color: u32| {
+            let color = color & 0xff;
+            let part = if dark { color.saturating_sub(back) * 255 / (255 - back) } else { back.saturating_sub(color) * 255 / back };
+            0x010101 * match (dark, white) {
+                (true, true) => 255,
+                (true, false) => part,
+                (false, true) => 255 - part,
+                (false, false) => 0,
+            }
+        };
+        Theme { back: if white { 0xffffff } else { 0 }, line: layer(self.line), pick: layer(self.pick), ..self }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Face {
     Text,
