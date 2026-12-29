@@ -158,7 +158,8 @@ const UNSEEN: i32 = 150;
 
 /// What the panel belongs to on the screen. It can get taller while it is up.
 struct Anchor {
-    caret: Option<Rect>,
+    /// The caret, or the mouse when there is none to be found.
+    at: Option<Rect>,
     window: Rect,
     work: Rect,
     /// The window is in a layer above ours.
@@ -166,6 +167,11 @@ struct Anchor {
 }
 
 impl Anchor {
+    /// Not at the mouse when the window covers us, the panel would open behind it.
+    fn at(caret: Option<Rect>, mouse: Option<POINT>, covered: bool) -> Option<Rect> {
+        if covered { None } else { caret.or(mouse.map(|m| Rect::new(m.x, m.y, 0, 0))) }
+    }
+
     fn gap(size: &Size) -> i32 {
         size.px(8)
     }
@@ -174,13 +180,13 @@ impl Anchor {
     fn room(&self, size: &Size) -> i32 {
         let tall = self.work.h();
         let free = |c: Rect| (self.work.bottom - c.bottom).max(c.top - self.work.top) - 2 * Anchor::gap(size);
-        self.caret.map_or(tall * 4 / 5, free).max(tall / 2)
+        self.at.map_or(tall * 4 / 5, free).max(tall / 2)
     }
 
     fn place(&self, size: &Size, h: i32) -> (i32, i32) {
         match self.covered {
             true => beside(self.window, self.work, (size.w, h)),
-            false => place(self.caret, self.window, self.work, (size.w, h), Anchor::gap(size)),
+            false => place(self.at, self.window, self.work, (size.w, h), Anchor::gap(size)),
         }
     }
 }
@@ -333,14 +339,17 @@ impl App {
         let (window, mut screen) = around(target);
         let covered = covers_us(target);
         let caret = if target.is_null() || covered { None } else { self.caret.find(target, window, screen.dpi) };
-        if let Some(c) = caret {
-            screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: c.left, y: c.top }, MONITOR_DEFAULTTONEAREST) });
+        let mut mouse = POINT { x: 0, y: 0 };
+        let known = unsafe { GetCursorPos(&mut mouse) } != 0;
+        let at = Anchor::at(caret, known.then_some(mouse), covered);
+        if let Some(r) = at {
+            screen = Screen::at(unsafe { MonitorFromPoint(POINT { x: r.left, y: r.top }, MONITOR_DEFAULTTONEAREST) });
         }
         let (size, theme) = (theme::size(screen.dpi), theme(&Hive::default()));
         if self.fonts.as_ref().is_none_or(|f| f.0 != size) {
             self.fonts = Some((size, Fonts::new(&size)));
         }
-        let anchor = Anchor { caret, window, work: screen.work, covered };
+        let anchor = Anchor { at, window, work: screen.work, covered };
         let Some(ink) = Ink::new(size.w, view::height(&self.deck, false, &size, anchor.room(&size))) else { return };
         let mut panel = Panel::open(&self.deck);
         let admin = !target.is_null() && out_of_reach(target);
@@ -350,8 +359,6 @@ impl App {
             None if admin => Some("Runs as admin, press Ctrl+V there yourself".into()),
             None => None,
         };
-        let mut mouse = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut mouse) };
         self.up = Some(Up {
             target,
             admin,
@@ -852,6 +859,23 @@ mod tests {
 
     fn units(text: &str) -> Vec<u8> {
         text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn it_opens_at_the_caret_or_else_at_the_mouse_but_never_behind_start() {
+        let (work, window) = (Rect::new(-1920, 0, 1920, 1040), Rect::new(-1400, 140, 860, 900));
+        let size = Size::new(144);
+        let open = |caret, mouse: Option<(i32, i32)>, covered| {
+            let at = Anchor::at(caret, mouse.map(|(x, y)| POINT { x, y }), covered);
+            Anchor { at, window, work, covered }.place(&size, 400)
+        };
+        let caret = Some(Rect::new(-1500, 200, 1, 20));
+        assert_eq!(open(caret, Some((-1700, 100)), false), (-1500, 232));
+        assert_eq!(open(None, Some((-1700, 100)), false), (-1700, 112));
+        // in the corner it goes above and to the left
+        assert_eq!(open(None, Some((-1, 1039)), false), (-size.w, 627));
+        assert_eq!(open(None, Some((-1000, 500)), true), beside(window, work, (size.w, 400)));
+        assert_eq!(open(None, None, false), place(None, window, work, (size.w, 400), 12));
     }
 
     #[test]
